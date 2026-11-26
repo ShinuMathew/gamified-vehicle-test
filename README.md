@@ -1,4 +1,4 @@
-# CV Drive — gamified connected-vehicle telemetry
+# Gamified Vehicle Test: connected-vehicle telemetry simulator
 
 A 3D browser driving game on a live US map that streams realistic connected-vehicle telemetry
 (trips, ignition, GPS, speed, odometer, driving events) to a CLI collector. Use it to seed and

@@ -33,7 +33,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0f16; col
 #vehicle-panel { top: 14px; left: 14px; width: 300px; max-height: calc(100vh - 290px); overflow: auto; }
 #vehicle-panel .row { line-height: 1.6; }
 .brand { font-weight: 800; letter-spacing: 0.12em; font-size: 15px; margin-bottom: 6px; }
-.brand span { color: var(--accent); margin-left: 2px; }
+.brand span { color: var(--accent); margin-left: 0.4em; }
 
 #world-panel { top: 14px; right: 14px; width: 290px; }
 #world-panel .title { display: block; color: var(--muted); margin-bottom: 6px; }

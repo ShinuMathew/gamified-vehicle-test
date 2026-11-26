@@ -1,4 +1,8 @@
-# CV Drive POC: session context
+# Gamified Vehicle Test POC: session context
+
+The project was called "CV Drive" during the POC. Internal identifiers keep the old prefix: the
+`cv_` browser-storage keys (renaming them would wipe saved vehicles), the `window.cvDrive` debug
+handle and the `1CV…` VIN prefix.
 
 This is a handover record of how the proof of concept was built: what exists, why it is the way it
 is, what was verified, and what is still open. Read it before extending the project. The

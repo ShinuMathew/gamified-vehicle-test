@@ -1,16 +1,16 @@
 #!/usr/bin/env node
-// cv-telemetry — CLI for the CV Drive telemetry collector.
+// gamified-vehicle-test — CLI for the Gamified Vehicle Test telemetry collector.
 //
-//   cv-telemetry serve     start the collector + serve the game   (default)
-//   cv-telemetry tail      stream live telemetry from a running collector
-//   cv-telemetry vehicles  show the current state of every vehicle
+//   gamified-vehicle-test serve     start the collector + serve the game   (default)
+//   gamified-vehicle-test tail      stream live telemetry from a running collector
+//   gamified-vehicle-test vehicles  show the current state of every vehicle
 
 import { parseArgs } from 'node:util';
 import { createTelemetryServer } from './server.js';
 import { makeFormatter, makeColors } from './format.js';
 
 const HELP = `
-cv-telemetry — connected-vehicle telemetry collector for the CV Drive game
+gamified-vehicle-test — connected-vehicle telemetry collector for the Gamified Vehicle Test game
 
 Usage
   node server/cli.js [serve] [options]     Start collector and host the game
@@ -97,7 +97,7 @@ async function serve() {
   console.error(
     [
       '',
-      c.bold(c.cyan('  CV Drive telemetry collector')),
+      c.bold(c.cyan('  Gamified Vehicle Test telemetry collector')),
       '',
       `  ${c.bold('Game')}         ${base}/            ${c.gray('open this in a browser and press I to start the engine')}`,
       `  ${c.bold('Ingest')}       POST ${base}/ingest`,

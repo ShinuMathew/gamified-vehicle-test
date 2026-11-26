@@ -1,10 +1,10 @@
 {
-  "name": "cv-drive-telemetry",
+  "name": "gamified-vehicle-test",
   "version": "0.1.0",
   "description": "3D browser driving game on a live US map that emits connected-vehicle telemetry, plus a CLI server that collects it.",
   "type": "module",
   "bin": {
-    "cv-telemetry": "server/cli.js"
+    "gamified-vehicle-test": "server/cli.js"
   },
   "scripts": {
     "start": "node server/cli.js serve",

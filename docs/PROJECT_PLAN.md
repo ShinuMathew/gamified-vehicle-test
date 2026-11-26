@@ -1,4 +1,4 @@
-# CV Drive: project plan (draft v0.1)
+# Gamified Vehicle Test: project plan (draft v0.1)
 
 **Status:** POC complete and judged a success. This draft plans the expansion and is meant to be
 edited. Phase estimates are rough and assume one engineer working with Claude Code; they will change
@@ -7,7 +7,7 @@ exists today.
 
 ## 1. Vision
 
-CV Drive becomes a **telemetry generator for testing and demonstrating a connected-vehicle data
+Gamified Vehicle Test becomes a **telemetry generator for testing and demonstrating a connected-vehicle data
 platform**. It is a gamified simulator that produces realistic, labelled vehicle data on real road
 networks, in two modes:
 
@@ -45,7 +45,7 @@ Goal: make the existing output trustworthy and easy to integrate.
 - [ ] **Data-quality injection, configurable:** GPS dropouts and jumps, duplicates, out-of-order
       delivery, clock skew, late batches, missing fields. These test platform robustness.
 - [ ] **Collector persistence:** SQLite to start, Postgres option. Add an API key on `/ingest`,
-      retention and replay (`cv-telemetry replay file.ndjson --speed 10x`).
+      retention and replay (`gamified-vehicle-test replay file.ndjson --speed 10x`).
 - [ ] **Packaging:** a Dockerfile and `docker compose up`. Vendor the CDN libraries, models and an
       optional tile extract for offline demos.
 - [ ] **Tests:** unit tests for signals, event detectors and the trip state machine; a Playwright

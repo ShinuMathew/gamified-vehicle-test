@@ -299,7 +299,7 @@ export function createTelemetryServer(opts) {
           connection: 'keep-alive',
           ...CORS,
         });
-        res.write(': connected to cv-telemetry stream\n\n');
+        res.write(': connected to gamified-vehicle-test stream\n\n');
         const types = url.searchParams.get('type');
         const client = {
           res,
