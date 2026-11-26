@@ -706,8 +706,8 @@ function updatePhysics(dt, worldReady) {
 
   state.throttle = approach(state.throttle, up && drive ? 1 : 0, dt * (up ? 1.5 : 5));
   state.brake = approach(state.brake, down ? 1 : 0, dt * (down ? 2.5 : 6));
-  // A flat tyre pulls the car towards that side.
-  const steerTarget = (left ? 1 : 0) - (right ? 1 : 0) + (Math.abs(state.speed) > 2 ? -signals.flatSide * 0.18 : 0);
+  // An under-inflated tyre on one side gives a gentle pull towards it (correctable with A/D).
+  const steerTarget = (left ? 1 : 0) - (right ? 1 : 0) + (Math.abs(state.speed) > 2 ? -signals.pull * 0.05 : 0);
   state.steer = approach(state.steer, steerTarget, dt * (steerTarget ? 2.2 : 4));
 
   const v = state.speed;
@@ -718,7 +718,7 @@ function updatePhysics(dt, worldReady) {
   let vmax = state.onRoad ? P.maxFwd : P.offroadMax;
   if (dmg > 85) vmax = Math.min(vmax, 9);
   else if (dmg > 60) vmax = Math.min(vmax, 18);
-  if (signals.flatSide) vmax = Math.min(vmax, 20);
+  if (signals.anyFlat) vmax = Math.min(vmax, 20);
   const resist = speedAbs > 0.05 ? P.rolling + P.aero * v * v : 0;
   let a = -dir * resist;
 
@@ -732,6 +732,9 @@ function updatePhysics(dt, worldReady) {
     if (state.throttle) a += (boost ? P.boost : P.accel) * state.throttle;
     else if (state.brake && drive) a -= P.accel * 0.6 * state.brake;
   }
+  // Engine braking: lifting off in gear slows the car (about 30 mph → 0 in ~11 s), on top of rolling
+  // resistance and drag. Only with the engine running and no pedal pressed.
+  if (drive && !state.throttle && !state.brake && !hard && speedAbs > 0.3) a -= dir * Math.min(1.2, 0.4 + 0.03 * speedAbs);
   if (hard && speedAbs > 0.05) a -= dir * P.hardBrake;
   if (speedAbs > vmax) a -= dir * 2.5; // scrub speed gently when leaving the road
 

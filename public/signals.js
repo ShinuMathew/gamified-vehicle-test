@@ -31,12 +31,15 @@ export class VehicleSignals {
     return (t.cold * (t.temp + 273.15)) / (AMBIENT_C + 273.15);
   }
 
-  // Which side (-1 left, +1 right, 0 none) has a flat — the car pulls that way.
-  get flatSide() {
-    const flat = (w) => this.pressure(w) < 15;
-    if (flat('fl') || flat('rl')) return -1;
-    if (flat('fr') || flat('rr')) return 1;
-    return 0;
+  // How hard under-inflated tyres pull the car sideways: -1 (left) .. +1 (right), 0 when balanced.
+  // Deflation counts from 20 psi down to flat; flats on both sides cancel out.
+  get pull() {
+    const d = (w) => Math.max(0, Math.min(1, (20 - this.pressure(w)) / 20));
+    return (d('fr') + d('rr') - d('fl') - d('rl')) / 2;
+  }
+
+  get anyFlat() {
+    return WHEELS.some((w) => this.pressure(w) < 15);
   }
 
   get fuelPct() {
