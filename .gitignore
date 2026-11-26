@@ -1,0 +1,16 @@
+node_modules/
+.DS_Store
+*.log
+
+# telemetry captures written with --out
+*.ndjson
+
+# drop-in third-party models: check their licences before committing them
+public/models/*.glb
+public/models/*.gltf
+public/models/people/*.glb
+public/models/people/*.gltf
+public/models/people/*.fbx
+
+# local Claude Code settings
+.claude/settings.local.json

@@ -1,0 +1,1018 @@
+// Streams OpenStreetMap vector tiles (OpenMapTiles schema via OpenFreeMap) around the car and
+// turns them into a drivable Three.js city: roads with lane markings, sidewalks, crosswalks,
+// textured buildings, parks, water, street lights and trees. Also answers spatial queries
+// (nearest road, road name, building collision) for the game.
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import Pbf from 'pbf';
+import { VectorTile, classifyRings } from '@mapbox/vector-tile';
+import { getTextures, FACADE_REPEAT } from './textures.js';
+import { getTreeKit } from './trees.js';
+
+export const M_PER_DEG = 111_320;
+const Z = 14;
+const LOAD_RADIUS = 1200;
+const UNLOAD_RADIUS = 2800;
+const CELL = 32;
+const TILEJSON = 'https://tiles.openfreemap.org/planet';
+
+export const ORDER = { ground: 0, grass: 1, water: 2, sidewalk: 3, road: 4, marking: 5 };
+
+const NON_DRIVABLE = new Set(['path', 'rail', 'transit', 'ferry', 'cable_car', 'aerialway', 'pier', 'bridge_pier', 'track']);
+const SIDEWALK = new Set(['primary', 'secondary', 'tertiary', 'minor']);
+const CENTER_LINE = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary']);
+const EDGE_LINE = new Set(['motorway', 'trunk', 'primary']);
+const STREET_LIGHT = new Set(['trunk', 'primary', 'secondary', 'tertiary']);
+const STREET_TREE = new Set(['tertiary', 'minor']);
+const GRASS_CLASSES = new Set(['grass', 'wood', 'farmland', 'wetland', 'park', 'garden', 'pitch', 'golf_course', 'cemetery']);
+const SIDEWALK_W = 3.5;
+const WHITE = [0.92, 0.92, 0.9];
+const YELLOW = [0.93, 0.72, 0.18];
+
+// Default US posted limits by road class (OpenMapTiles carries no maxspeed tag).
+export function speedLimitMph(cls, ramp = false) {
+  if (ramp) return 35;
+  return { motorway: 65, trunk: 55, primary: 40, secondary: 35, tertiary: 30, minor: 25, service: 15, track: 15, raceway: 65, busway: 25 }[cls] ?? 25;
+}
+
+export function roadHalfWidth(cls, oneway, ramp) {
+  if (ramp) return 2.9;
+  if (oneway) return ({ motorway: 5.8, trunk: 5.8, primary: 5.4, secondary: 5.2, tertiary: 4.6, minor: 3.6, service: 2.4 }[cls] ?? 3);
+  return ({ motorway: 7.5, trunk: 7, primary: 7, secondary: 6.2, tertiary: 5.2, minor: 4, service: 2.4, raceway: 5, busway: 3.5 }[cls] ?? 3);
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------
+class Buf {
+  constructor(colors = false) {
+    this.pos = [];
+    this.uv = [];
+    this.nrm = [];
+    this.col = colors ? [] : null;
+  }
+  v(x, y, z, u, w, nx = 0, ny = 1, nz = 0, c = null) {
+    this.pos.push(x, y, z);
+    this.uv.push(u, w);
+    this.nrm.push(nx, ny, nz);
+    if (this.col) this.col.push(c[0], c[1], c[2]);
+  }
+  get empty() {
+    return this.pos.length === 0;
+  }
+  // Make every triangle face up (+Y) so flat layers light correctly with front-face culling.
+  faceUp() {
+    const { pos, uv, col } = this;
+    const swap = (arr, size, i, j) => {
+      for (let k = 0; k < size; k++) {
+        const t = arr[i * size + k];
+        arr[i * size + k] = arr[j * size + k];
+        arr[j * size + k] = t;
+      }
+    };
+    for (let t = 0; t < pos.length / 9; t++) {
+      const a = t * 3;
+      const ax = pos[a * 3], az = pos[a * 3 + 2];
+      const bx = pos[a * 3 + 3], bz = pos[a * 3 + 5];
+      const cx = pos[a * 3 + 6], cz = pos[a * 3 + 8];
+      if ((bz - az) * (cx - ax) - (bx - ax) * (cz - az) < 0) {
+        swap(pos, 3, a + 1, a + 2);
+        swap(uv, 2, a + 1, a + 2);
+        if (col) swap(col, 3, a + 1, a + 2);
+      }
+    }
+    return this;
+  }
+  geometry() {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(this.nrm, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(this.uv, 2));
+    if (this.col) g.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
+    g.computeBoundingSphere();
+    return g;
+  }
+}
+
+// Flat quad on the ground (a→b→c→d around), planar UVs scaled by `uvScale` metres.
+function flatQuad(buf, a, b, c, d, color, uvScale = 1, y = 0) {
+  for (const p of [a, b, c, a, c, d]) buf.v(p[0], y, p[1], p[0] / uvScale, p[1] / uvScale, 0, 1, 0, color);
+}
+
+function liangBarsky(ax, ay, bx, by, E) {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+  for (const [p, q] of [
+    [-dx, ax],
+    [dx, E - ax],
+    [-dy, ay],
+    [dy, E - ay],
+  ]) {
+    if (p === 0) {
+      if (q < 0) return null;
+    } else {
+      const t = q / p;
+      if (p < 0) {
+        if (t > t1) return null;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return null;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return [t0, t1];
+}
+
+// Clip a polyline to the tile square so neighbouring tiles meet exactly at the border.
+function clipLine(line, E) {
+  const out = [];
+  let cur = null;
+  for (let i = 0; i < line.length - 1; i++) {
+    const a = line[i];
+    const b = line[i + 1];
+    const c = liangBarsky(a.x, a.y, b.x, b.y, E);
+    if (!c) {
+      cur = null;
+      continue;
+    }
+    const [t0, t1] = c;
+    const p0 = { x: a.x + (b.x - a.x) * t0, y: a.y + (b.y - a.y) * t0, orig: t0 === 0 };
+    const p1 = { x: a.x + (b.x - a.x) * t1, y: a.y + (b.y - a.y) * t1, orig: t1 === 1 };
+    if (!cur || t0 > 0) {
+      cur = [p0];
+      out.push(cur);
+    }
+    cur.push(p1);
+    if (t1 < 1) cur = null;
+  }
+  return out.filter((l) => l.length >= 2);
+}
+
+// Sutherland–Hodgman clip of a ring to the tile square.
+function clipRing(ring, E) {
+  let pts = ring;
+  const edges = [
+    (p) => p.x >= 0,
+    (p) => p.x <= E,
+    (p) => p.y >= 0,
+    (p) => p.y <= E,
+  ];
+  const inter = [
+    (a, b) => ({ x: 0, y: a.y + ((b.y - a.y) * (0 - a.x)) / (b.x - a.x) }),
+    (a, b) => ({ x: E, y: a.y + ((b.y - a.y) * (E - a.x)) / (b.x - a.x) }),
+    (a, b) => ({ x: a.x + ((b.x - a.x) * (0 - a.y)) / (b.y - a.y), y: 0 }),
+    (a, b) => ({ x: a.x + ((b.x - a.x) * (E - a.y)) / (b.y - a.y), y: E }),
+  ];
+  for (let e = 0; e < 4 && pts.length; e++) {
+    const inside = edges[e];
+    const out = [];
+    for (let i = 0; i < pts.length; i++) {
+      const cur = pts[i];
+      const prev = pts[(i + pts.length - 1) % pts.length];
+      if (inside(cur)) {
+        if (!inside(prev)) out.push(inter[e](prev, cur));
+        out.push(cur);
+      } else if (inside(prev)) out.push(inter[e](prev, cur));
+    }
+    pts = out;
+  }
+  return pts;
+}
+
+function openRing(r) {
+  if (r.length > 1 && r[0].x === r[r.length - 1].x && r[0].y === r[r.length - 1].y) return r.slice(0, -1);
+  return r;
+}
+
+function signedArea(ring) {
+  let a = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const [x1, z1] = ring[i];
+    const [x2, z2] = ring[(i + 1) % ring.length];
+    a += x1 * z2 - x2 * z1;
+  }
+  return a / 2;
+}
+
+function pointInRing(x, z, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, zi] = ring[i];
+    const [xj, zj] = ring[j];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function hash(n) {
+  n = Math.imul(n ^ (n >>> 16), 0x45d9f3b);
+  n = Math.imul(n ^ (n >>> 16), 0x45d9f3b);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+}
+
+// A road polyline in local metres with cumulative lengths and per-segment normals.
+function makeLine(pts) {
+  const cum = [0];
+  const nrm = [];
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i][0] - pts[i - 1][0];
+    const dz = pts[i][1] - pts[i - 1][1];
+    const len = Math.hypot(dx, dz) || 1e-6;
+    cum.push(cum[i - 1] + len);
+    nrm.push([-dz / len, dx / len]);
+  }
+  return { pts, cum, nrm, length: cum[cum.length - 1] };
+}
+
+export function pointAt(line, s) {
+  const { pts, cum } = line;
+  let i = 0;
+  while (i < cum.length - 2 && cum[i + 1] < s) i++;
+  const t = (s - cum[i]) / (cum[i + 1] - cum[i] || 1);
+  return [pts[i][0] + (pts[i + 1][0] - pts[i][0]) * t, pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t, i];
+}
+
+// Paint a stripe along the line between s0 and s1 at lateral offset `off`.
+function stripe(buf, line, s0, s1, off, w, color) {
+  const { pts, cum, nrm } = line;
+  s0 = Math.max(0, s0);
+  s1 = Math.min(line.length, s1);
+  if (s1 - s0 < 0.05) return;
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (cum[i + 1] <= s0 || cum[i] >= s1) continue;
+    const a = Math.max(s0, cum[i]);
+    const b = Math.min(s1, cum[i + 1]);
+    const L = cum[i + 1] - cum[i] || 1;
+    const ta = (a - cum[i]) / L;
+    const tb = (b - cum[i]) / L;
+    const [nx, nz] = nrm[i];
+    const ax = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * ta;
+    const az = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * ta;
+    const bx = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * tb;
+    const bz = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * tb;
+    const o1 = off - w / 2;
+    const o2 = off + w / 2;
+    flatQuad(buf, [ax + nx * o1, az + nz * o1], [bx + nx * o1, bz + nz * o1], [bx + nx * o2, bz + nz * o2], [ax + nx * o2, az + nz * o2], color);
+  }
+}
+
+// Road surface ribbon with mitred joints. UV u spans the width, v runs along the road (8 m repeat).
+function ribbon(buf, line, hw, planar = 0) {
+  const { pts, cum, nrm } = line;
+  const n = pts.length;
+  const L = [];
+  const R = [];
+  for (let i = 0; i < n; i++) {
+    const n1 = nrm[Math.max(0, i - 1)];
+    const n2 = nrm[Math.min(nrm.length - 1, i)];
+    let mx = n1[0] + n2[0];
+    let mz = n1[1] + n2[1];
+    const ml = Math.hypot(mx, mz) || 1;
+    mx /= ml;
+    mz /= ml;
+    const scale = Math.min(2.5, 1 / Math.max(0.4, mx * n2[0] + mz * n2[1]));
+    const o = hw * scale;
+    L.push([pts[i][0] + mx * o, pts[i][1] + mz * o]);
+    R.push([pts[i][0] - mx * o, pts[i][1] - mz * o]);
+  }
+  const uw = (2 * hw) / 8;
+  for (let i = 0; i < n - 1; i++) {
+    const v0 = cum[i] / 8;
+    const v1 = cum[i + 1] / 8;
+    const quad = [
+      [L[i], 0, v0],
+      [L[i + 1], 0, v1],
+      [R[i + 1], uw, v1],
+      [L[i], 0, v0],
+      [R[i + 1], uw, v1],
+      [R[i], uw, v0],
+    ];
+    for (const [p, u, v] of quad) {
+      if (planar) buf.v(p[0], 0, p[1], p[0] / planar, p[1] / planar);
+      else buf.v(p[0], 0, p[1], u, v);
+    }
+  }
+}
+
+function disc(buf, x, z, r, uvScale, segs = 20) {
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const p1 = [x + Math.cos(a0) * r, z + Math.sin(a0) * r];
+    const p2 = [x + Math.cos(a1) * r, z + Math.sin(a1) * r];
+    for (const p of [[x, z], p1, p2]) buf.v(p[0], 0, p[1], p[0] / uvScale, p[1] / uvScale);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Props
+// ---------------------------------------------------------------------------
+function makePropGeometry() {
+  const pole = new THREE.CylinderGeometry(0.08, 0.13, 8, 8).translate(0, 4, 0);
+  const arm = new THREE.BoxGeometry(2.4, 0.1, 0.1).translate(1.2, 7.85, 0);
+  const lamp = new THREE.BoxGeometry(0.7, 0.16, 0.32).translate(2.3, 7.75, 0);
+  const light = mergeGeometries([pole, arm, lamp]);
+  return { light };
+}
+
+// ---------------------------------------------------------------------------
+// World
+// ---------------------------------------------------------------------------
+export class World {
+  constructor(scene) {
+    this.scene = scene;
+    this.tiles = new Map();
+    this.origin = null;
+    this.template = null;
+    this.generation = 0;
+    this.queue = Promise.resolve();
+    this.props = makePropGeometry();
+
+    const t = getTextures();
+    const flat = (opts, order) => {
+      const m = new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0, depthWrite: false, ...opts });
+      m.userData.order = order;
+      return m;
+    };
+    this.mat = {
+      road: flat({ map: t.asphalt, roughness: 0.88 }, ORDER.road),
+      junction: flat({ map: t.asphalt, roughness: 0.88 }, ORDER.road),
+      sidewalk: flat({ map: t.concrete }, ORDER.sidewalk),
+      marking: flat({ vertexColors: true, roughness: 0.55 }, ORDER.marking),
+      grass: flat({ map: t.grass }, ORDER.grass),
+      water: flat({ color: 0x3d6f8e, roughness: 0.12, metalness: 0.3 }, ORDER.water),
+      roof: new THREE.MeshStandardMaterial({ map: t.roof, roughness: 0.9, vertexColors: true }),
+      facade: Object.fromEntries(
+        Object.entries(t.facade).map(([k, map]) => [
+          k,
+          new THREE.MeshStandardMaterial({
+            map,
+            vertexColors: true,
+            roughness: k === 'glass' ? 0.12 : k === 'modern' ? 0.45 : 0.88,
+            metalness: k === 'glass' ? 0.55 : k === 'modern' ? 0.25 : 0,
+          }),
+        ]),
+      ),
+      light: new THREE.MeshStandardMaterial({ color: 0x4a4f55, roughness: 0.5, metalness: 0.6 }),
+    };
+  }
+
+  async init() {
+    const tj = await (await fetch(TILEJSON)).json();
+    this.template = tj.tiles[0];
+  }
+
+  setOrigin(lat, lon) {
+    this.generation++;
+    for (const tile of this.tiles.values()) this.dropTile(tile);
+    this.tiles.clear();
+    this.origin = { lat, lon, kx: M_PER_DEG * Math.cos((lat * Math.PI) / 180) };
+  }
+
+  toLocal(lat, lon) {
+    return [(lon - this.origin.lon) * this.origin.kx, -(lat - this.origin.lat) * M_PER_DEG];
+  }
+
+  toLatLon(x, z) {
+    return [this.origin.lat - z / M_PER_DEG, this.origin.lon + x / this.origin.kx];
+  }
+
+  tileOf(lat, lon) {
+    const n = 2 ** Z;
+    const x = Math.floor(((lon + 180) / 360) * n);
+    const r = (lat * Math.PI) / 180;
+    const y = Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n);
+    return [x, y];
+  }
+
+  tileLonLat(tx, ty, fx = 0, fy = 0) {
+    const n = 2 ** Z;
+    const lon = ((tx + fx) / n) * 360 - 180;
+    const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (ty + fy)) / n))) * 180) / Math.PI;
+    return [lat, lon];
+  }
+
+  isReady(lat, lon) {
+    const [x, y] = this.tileOf(lat, lon);
+    return this.tiles.get(`${x}/${y}`)?.state === 'ready';
+  }
+
+  get loading() {
+    let n = 0;
+    for (const t of this.tiles.values()) if (t.state !== 'ready' && t.state !== 'error') n++;
+    return n;
+  }
+
+  // Load tiles near the car, nearest first; drop far ones.
+  update(lat, lon) {
+    if (!this.template || !this.origin) return;
+    const dLat = LOAD_RADIUS / M_PER_DEG;
+    const dLon = LOAD_RADIUS / this.origin.kx;
+    const [x0, y0] = this.tileOf(lat + dLat, lon - dLon);
+    const [x1, y1] = this.tileOf(lat - dLat, lon + dLon);
+    const [cx, cz] = this.toLocal(lat, lon);
+    const wanted = [];
+    for (let x = x0; x <= x1; x++) {
+      for (let y = y0; y <= y1; y++) {
+        const key = `${x}/${y}`;
+        if (this.tiles.has(key)) continue;
+        const [la, lo] = this.tileLonLat(x, y, 0.5, 0.5);
+        const [tx, tz] = this.toLocal(la, lo);
+        wanted.push({ key, x, y, d: Math.hypot(tx - cx, tz - cz) });
+      }
+    }
+    wanted.sort((a, b) => a.d - b.d);
+    for (const w of wanted) this.loadTile(w.x, w.y);
+
+    for (const tile of this.tiles.values()) {
+      if (tile.state !== 'ready') continue;
+      const b = tile.bounds;
+      const dx = Math.max(b.minX - cx, 0, cx - b.maxX);
+      const dz = Math.max(b.minZ - cz, 0, cz - b.maxZ);
+      if (Math.hypot(dx, dz) > UNLOAD_RADIUS) {
+        this.dropTile(tile);
+        this.tiles.delete(tile.key);
+      }
+    }
+  }
+
+  loadTile(x, y) {
+    const key = `${x}/${y}`;
+    const gen = this.generation;
+    const [aLat, aLon] = this.tileLonLat(x, y);
+    const [bLat, bLon] = this.tileLonLat(x + 1, y + 1);
+    const [ax, az] = this.toLocal(aLat, aLon);
+    const [bx, bz] = this.toLocal(bLat, bLon);
+    const tile = {
+      key,
+      x,
+      y,
+      state: 'loading',
+      group: new THREE.Group(),
+      grid: new Map(),
+      walkways: [],
+      trees: [],
+      lanes: [],
+      bounds: { minX: Math.min(ax, bx), maxX: Math.max(ax, bx), minZ: Math.min(az, bz), maxZ: Math.max(az, bz) },
+    };
+    this.tiles.set(key, tile);
+    const url = this.template.replace('{z}', Z).replace('{x}', x).replace('{y}', y);
+    const data = fetch(url).then((r) => {
+      if (!r.ok) throw new Error(`tile ${key}: HTTP ${r.status}`);
+      return r.arrayBuffer();
+    });
+    // Build one tile at a time so the frame rate stays smooth.
+    this.queue = this.queue
+      .then(() => data)
+      .then(async (buf) => {
+        if (gen !== this.generation) return;
+        tile.state = 'building';
+        await this.buildTile(tile, new VectorTile(new Pbf(buf)), gen);
+        if (gen !== this.generation) return this.dropTile(tile);
+        this.scene.add(tile.group);
+        tile.state = 'ready';
+      })
+      .catch((err) => {
+        if (err !== ABORT) console.warn(err);
+        tile.state = 'error';
+        setTimeout(() => {
+          if (this.tiles.get(key) === tile) this.tiles.delete(key); // retry on a later update
+        }, 5000);
+      });
+  }
+
+  dropTile(tile) {
+    this.scene.remove(tile.group);
+    tile.group.traverse((o) => o.geometry?.dispose());
+  }
+
+  // -------------------------------------------------------------------------
+  // Spatial index
+  // -------------------------------------------------------------------------
+  gridAdd(tile, item, minX, minZ, maxX, maxZ) {
+    for (let cx = Math.floor(minX / CELL); cx <= Math.floor(maxX / CELL); cx++) {
+      for (let cz = Math.floor(minZ / CELL); cz <= Math.floor(maxZ / CELL); cz++) {
+        const k = `${cx},${cz}`;
+        let cell = tile.grid.get(k);
+        if (!cell) tile.grid.set(k, (cell = []));
+        cell.push(item);
+      }
+    }
+  }
+
+  *nearby(x, z, r) {
+    const seen = new Set();
+    for (const tile of this.tiles.values()) {
+      if (tile.state !== 'ready' && tile.state !== 'building') continue;
+      const b = tile.bounds;
+      if (x < b.minX - r || x > b.maxX + r || z < b.minZ - r || z > b.maxZ + r) continue;
+      for (let cx = Math.floor((x - r) / CELL); cx <= Math.floor((x + r) / CELL); cx++) {
+        for (let cz = Math.floor((z - r) / CELL); cz <= Math.floor((z + r) / CELL); cz++) {
+          const cell = tile.grid.get(`${cx},${cz}`);
+          if (!cell) continue;
+          for (const it of cell) {
+            if (seen.has(it)) continue;
+            seen.add(it);
+            yield it;
+          }
+        }
+      }
+    }
+  }
+
+  static segDist(x, z, s) {
+    const dx = s.bx - s.ax;
+    const dz = s.bz - s.az;
+    const len2 = dx * dx + dz * dz || 1e-9;
+    const t = Math.max(0, Math.min(1, ((x - s.ax) * dx + (z - s.az) * dz) / len2));
+    const px = s.ax + t * dx;
+    const pz = s.az + t * dz;
+    return [Math.hypot(x - px, z - pz), px, pz];
+  }
+
+  // Nearest drivable road; `score(dist, seg)` (lower wins) lets callers prefer certain classes.
+  nearestRoad(x, z, r = 30, score = (d, s) => d - s.hw) {
+    let best = null;
+    for (const it of this.nearby(x, z, r)) {
+      if (it.type !== 'road') continue;
+      const [d, px, pz] = World.segDist(x, z, it);
+      if (d > r) continue;
+      const sc = score(d, it);
+      if (sc !== null && (!best || sc < best.score)) best = { score: sc, d, px, pz, seg: it };
+    }
+    return best;
+  }
+
+  roadName(x, z, cls) {
+    let best = null;
+    for (const it of this.nearby(x, z, 40)) {
+      if (it.type !== 'name') continue;
+      const [d] = World.segDist(x, z, it);
+      const sc = d - (it.cls === cls ? 15 : 0);
+      if (d < 40 && (!best || sc < best.sc)) best = { sc, name: it.name };
+    }
+    return best?.name ?? '';
+  }
+
+  // What (if anything) the point (x, z) runs into: 'building', 'tree' or 'pole'. `pad` widens round obstacles.
+  hitObstacle(x, z, pad = 0) {
+    for (const it of this.nearby(x, z, 1.5)) {
+      if (it.type === 'tree' || it.type === 'pole') {
+        if (Math.hypot(x - it.x, z - it.z) < it.r + pad) return it.type;
+      } else if (it.type === 'building') {
+        if (x < it.minX || x > it.maxX || z < it.minZ || z > it.maxZ) continue;
+        if (pointInRing(x, z, it.ring)) return 'building';
+      }
+    }
+    return null;
+  }
+
+  // Sidewalk paths (road centre-lines + half width) for pedestrians.
+  *walkways() {
+    for (const tile of this.tiles.values()) {
+      if (tile.state !== 'ready') continue;
+      for (const w of tile.walkways) yield w;
+    }
+  }
+
+  insideBuilding(x, z) {
+    for (const it of this.nearby(x, z, 0)) {
+      if (it.type !== 'building') continue;
+      if (x < it.minX || x > it.maxX || z < it.minZ || z > it.maxZ) continue;
+      if (pointInRing(x, z, it.ring)) return true;
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // Tile → meshes
+  // -------------------------------------------------------------------------
+  async buildTile(tile, vt, gen) {
+    let t0 = performance.now();
+    const breathe = async () => {
+      if (performance.now() - t0 > 6) {
+        await yieldToBrowser();
+        t0 = performance.now();
+        if (gen !== this.generation) throw ABORT;
+      }
+    };
+    const n = 2 ** Z;
+    const kx = this.origin.kx;
+    const lat0 = this.origin.lat;
+    const lon0 = this.origin.lon;
+    const proj = (E) => (p) => {
+      const lon = ((tile.x + p.x / E) / n) * 360 - 180;
+      const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (tile.y + p.y / E)) / n))) * 180) / Math.PI;
+      return [(lon - lon0) * kx, -(lat - lat0) * M_PER_DEG];
+    };
+    const L = vt.layers;
+    const group = tile.group;
+
+    // ---- Roads: collect polylines and the junction graph ----
+    const roads = [];
+    const nodes = new Map();
+    if (L.transportation) {
+      const layer = L.transportation;
+      const P = proj(layer.extent);
+      for (let i = 0; i < layer.length; i++) {
+        const f = layer.feature(i);
+        const p = f.properties;
+        if (NON_DRIVABLE.has(p.class) || p.brunnel === 'tunnel' || f.type !== 2) continue;
+        const oneway = p.oneway === 1 || p.oneway === -1;
+        const hw = roadHalfWidth(p.class, oneway, p.ramp === 1);
+        for (const line of f.loadGeometry()) {
+          for (const piece of clipLine(line, layer.extent)) {
+            const pts = piece.map(P);
+            const road = { line: makeLine(pts), cls: p.class, hw, oneway, ramp: p.ramp === 1, nodes: [] };
+            if (road.line.length < 0.5) continue;
+            piece.forEach((pt, idx) => {
+              if (!pt.orig) return;
+              const k = `${pt.x},${pt.y}`;
+              let node = nodes.get(k);
+              if (!node) nodes.set(k, (node = { x: pts[idx][0], z: pts[idx][1], deg: 0, endpoint: false, hw: 0, sidewalk: false, roads: 0 }));
+              const end = idx === 0 || idx === piece.length - 1;
+              node.deg += end ? 1 : 2;
+              node.endpoint ||= end;
+              node.roads++;
+              node.hw = Math.max(node.hw, hw);
+              node.sidewalk ||= SIDEWALK.has(p.class) && !road.ramp;
+              road.nodes.push({ idx, node });
+            });
+            roads.push(road);
+          }
+        }
+        await breathe();
+      }
+    }
+
+    // ---- Road names ----
+    if (L.transportation_name) {
+      const layer = L.transportation_name;
+      const P = proj(layer.extent);
+      for (let i = 0; i < layer.length; i++) {
+        const f = layer.feature(i);
+        const name = f.properties['name:en'] || f.properties.name;
+        if (!name || f.type !== 2) continue;
+        for (const line of f.loadGeometry()) {
+          for (const piece of clipLine(line, layer.extent)) {
+            const pts = piece.map(P);
+            for (let j = 0; j < pts.length - 1; j++) {
+              const s = { type: 'name', name, cls: f.properties.class, ax: pts[j][0], az: pts[j][1], bx: pts[j + 1][0], bz: pts[j + 1][1] };
+              this.gridAdd(tile, s, Math.min(s.ax, s.bx), Math.min(s.az, s.bz), Math.max(s.ax, s.bx), Math.max(s.az, s.bz));
+            }
+          }
+        }
+      }
+    }
+
+    const roadBuf = new Buf();
+    const junctionBuf = new Buf();
+    const sideBuf = new Buf();
+    const markBuf = new Buf(true);
+    const lights = [];
+    const trees = [];
+
+    for (const road of roads) {
+      const { line, hw, cls } = road;
+      const { pts } = line;
+      // index for queries
+      for (let j = 0; j < pts.length - 1; j++) {
+        const s = { type: 'road', cls, hw, oneway: road.oneway, ax: pts[j][0], az: pts[j][1], bx: pts[j + 1][0], bz: pts[j + 1][1] };
+        this.gridAdd(tile, s, Math.min(s.ax, s.bx) - hw, Math.min(s.az, s.bz) - hw, Math.max(s.ax, s.bx) + hw, Math.max(s.az, s.bz) + hw);
+      }
+      ribbon(roadBuf, line, hw);
+      const sidewalk = SIDEWALK.has(cls) && !road.ramp;
+      if (sidewalk) ribbon(sideBuf, line, hw + SIDEWALK_W, 6);
+      if (sidewalk && line.length > 25) tile.walkways.push({ line, hw, tile });
+      // Drivable lanes for traffic, with their endpoints indexed so cars can route between roads.
+      if (cls !== 'service' && cls !== 'track' && line.length > 4) {
+        const lane = { line, hw, oneway: road.oneway, cls, tile };
+        tile.lanes.push(lane);
+        for (const atStart of [true, false]) {
+          const [ex, ez] = pts[atStart ? 0 : pts.length - 1];
+          this.gridAdd(tile, { type: 'end', x: ex, z: ez, lane, atStart }, ex - 1, ez - 1, ex + 1, ez + 1);
+        }
+      }
+
+      // Intersections along this road: keep paint out of them and add crosswalks.
+      const junctions = road.nodes.filter((n) => n.node.deg >= 3).map((n) => ({ s: line.cum[n.idx], node: n.node }));
+      const skip = [];
+      for (const j of junctions) {
+        const inner = j.node.hw + 0.8;
+        const walk = SIDEWALK.has(cls) && !road.ramp && cls !== 'motorway';
+        const clear = inner + (walk ? 4.4 : 1.5);
+        skip.push([j.s - clear, j.s + clear]);
+        if (walk) {
+          for (const [a, b] of [
+            [j.s + inner, j.s + inner + 3],
+            [j.s - inner - 3, j.s - inner],
+          ]) {
+            if (a < 0 || b > line.length) continue;
+            for (let o = -hw + 0.7; o <= hw - 0.6; o += 1.2) stripe(markBuf, line, a, b, o, 0.6, WHITE);
+            // Stop line across the approaching (right-hand) lanes. Line normals point to the right of travel.
+            const stopS = a < j.s ? a - 0.6 : b + 0.6;
+            if (!road.oneway) stripe(markBuf, line, stopS - 0.2, stopS + 0.2, a < j.s ? hw / 2 : -hw / 2, hw - 0.3, WHITE);
+          }
+        }
+      }
+      const spans = [[0, line.length]];
+      for (const [a, b] of skip) {
+        for (let k = spans.length - 1; k >= 0; k--) {
+          const [s0, s1] = spans[k];
+          if (b <= s0 || a >= s1) continue;
+          spans.splice(k, 1, ...[[s0, a], [b, s1]].filter(([u, v]) => v - u > 0.5));
+        }
+      }
+      const solid = (off, w, color) => spans.forEach(([a, b]) => stripe(markBuf, line, a, b, off, w, color));
+      const dashed = (off, w, color) =>
+        spans.forEach(([a, b]) => {
+          for (let s = Math.floor(a / 12) * 12; s < b; s += 12) stripe(markBuf, line, Math.max(a, s), Math.min(b, s + 3), off, w, color);
+        });
+
+      if (cls !== 'service' && !road.ramp) {
+        if (!road.oneway && CENTER_LINE.has(cls)) {
+          solid(0.17, 0.12, YELLOW);
+          solid(-0.17, 0.12, YELLOW);
+        }
+        if (road.oneway) {
+          const lanes = Math.max(1, Math.round((2 * hw) / 3.6));
+          for (let k = 1; k < lanes; k++) dashed(-hw + (k * 2 * hw) / lanes, 0.13, WHITE);
+        } else if (CENTER_LINE.has(cls)) {
+          const lanes = Math.max(1, Math.floor(hw / 3.4));
+          for (let k = 1; k < lanes; k++) {
+            dashed((k * hw) / lanes, 0.13, WHITE);
+            dashed((-k * hw) / lanes, 0.13, WHITE);
+          }
+        }
+        if (EDGE_LINE.has(cls)) {
+          solid(hw - 0.35, 0.15, road.oneway && cls === 'motorway' ? YELLOW : WHITE);
+          solid(-hw + 0.35, 0.15, WHITE);
+        }
+      }
+
+      // Street furniture on the sidewalks.
+      if (sidewalk && (STREET_LIGHT.has(cls) || STREET_TREE.has(cls))) {
+        const step = STREET_LIGHT.has(cls) ? 30 : 13;
+        let side = 1;
+        for (let s = step / 2; s < line.length; s += step) {
+          if (skip.some(([a, b]) => s > a - 2 && s < b + 2)) continue;
+          const [px, pz, i] = pointAt(line, s);
+          const [nx, nz] = line.nrm[i];
+          if (STREET_LIGHT.has(cls)) {
+            const o = side * (hw + 0.7);
+            lights.push([px + nx * o, pz + nz * o, Math.atan2(nz * side, -nx * side)]);
+            side = -side;
+          }
+          if (STREET_TREE.has(cls) || cls === 'secondary') {
+            for (const sd of [1, -1]) {
+              const h = hash(Math.floor(px * 7 + pz * 13 + sd * 5));
+              if (h < 0.25) continue;
+              const o = sd * (hw + 2.0 + h * 0.6);
+              trees.push([px + nx * o, pz + nz * o, 0.8 + h * 0.4, 'street', h]);
+            }
+          }
+        }
+      }
+      await breathe();
+    }
+
+    // Junction plates fill the gaps between ribbons that meet at angles.
+    for (const node of nodes.values()) {
+      if (node.deg < 2 || !(node.endpoint || node.deg >= 3) || node.roads < 2) continue;
+      disc(junctionBuf, node.x, node.z, node.hw * 1.02, 8);
+      if (node.sidewalk) disc(sideBuf, node.x, node.z, node.hw + SIDEWALK_W, 6);
+    }
+
+    // ---- Buildings ----
+    const wallBufs = {};
+    const roofBuf = new Buf(true);
+    if (L.building) {
+      const layer = L.building;
+      const E = layer.extent;
+      const P = proj(E);
+      for (let i = 0; i < layer.length; i++) {
+        const f = layer.feature(i);
+        const p = f.properties;
+        if (p.hide_3d || f.type !== 3) continue;
+        const h = Math.max(3, p.render_height ?? 8);
+        const minH = p.render_min_height ?? 0;
+        if (h - minH < 1) continue;
+        for (const poly of classifyRings(f.loadGeometry())) {
+          const outerT = openRing(poly[0]);
+          if (outerT.length < 3) continue;
+          let sx = 0;
+          let sy = 0;
+          for (const q of outerT) {
+            sx += q.x;
+            sy += q.y;
+          }
+          sx /= outerT.length;
+          sy /= outerT.length;
+          if (sx < 0 || sx >= E || sy < 0 || sy >= E) continue; // owned by the neighbouring tile
+          const rings = poly.map((r) => openRing(r).map(P)).filter((r) => r.length >= 3);
+          const seed = hash(Math.floor(sx * 4099 + sy * 7 + tile.x * 131 + tile.y));
+          this.addBuilding(tile, rings, h, minH, seed, p.colour, wallBufs, roofBuf);
+        }
+        await breathe();
+      }
+    }
+
+    // ---- Parks, grass and water ----
+    const grassBuf = new Buf();
+    const waterBuf = new Buf();
+    const polyLayer = async (layer, buf, accept, treeDensity = 0) => {
+      if (!layer) return;
+      const E = layer.extent;
+      const P = proj(E);
+      for (let i = 0; i < layer.length; i++) {
+        const f = layer.feature(i);
+        if (f.type !== 3 || !accept(f.properties)) continue;
+        for (const poly of classifyRings(f.loadGeometry())) {
+          const rings = poly.map((r) => clipRing(openRing(r), E).map(P)).filter((r) => r.length >= 3);
+          if (!rings.length || !rings[0]) continue;
+          const contour = rings[0].map(([x, z]) => new THREE.Vector2(x, z));
+          const holes = rings.slice(1).map((r) => r.map(([x, z]) => new THREE.Vector2(x, z)));
+          const all = contour.concat(...holes);
+          for (const tri of THREE.ShapeUtils.triangulateShape(contour, holes)) {
+            for (const k of tri) buf.v(all[k].x, 0, all[k].y, all[k].x / 10, all[k].y / 10);
+          }
+          if (treeDensity) {
+            const area = Math.abs(signedArea(rings[0]));
+            const count = Math.min(400, Math.floor((area / 400) * treeDensity));
+            let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+            for (const [x, z] of rings[0]) {
+              minX = Math.min(minX, x);
+              maxX = Math.max(maxX, x);
+              minZ = Math.min(minZ, z);
+              maxZ = Math.max(maxZ, z);
+            }
+            for (let k = 0; k < count * 2 && trees.length < 3500; k++) {
+              const x = minX + hash(k * 31 + i * 7 + 1) * (maxX - minX);
+              const z = minZ + hash(k * 17 + i * 13 + 2) * (maxZ - minZ);
+              if (pointInRing(x, z, rings[0])) trees.push([x, z, 0.85 + hash(k + i) * 0.6, 'park', hash(k * 3 + i)]);
+            }
+          }
+        }
+        await breathe();
+      }
+    };
+    await polyLayer(L.park, grassBuf, () => true, 1);
+    await polyLayer(L.landcover, grassBuf, (p) => GRASS_CLASSES.has(p.class) || GRASS_CLASSES.has(p.subclass), 0.5);
+    await polyLayer(L.water, waterBuf, (p) => p.brunnel !== 'tunnel');
+
+    // ---- Meshes ----
+    const addFlat = (buf, mat) => {
+      if (buf.empty) return;
+      const m = new THREE.Mesh(buf.faceUp().geometry(), mat);
+      m.renderOrder = mat.userData.order;
+      m.receiveShadow = true;
+      group.add(m);
+    };
+    addFlat(grassBuf, this.mat.grass);
+    addFlat(waterBuf, this.mat.water);
+    addFlat(sideBuf, this.mat.sidewalk);
+    addFlat(junctionBuf, this.mat.junction);
+    addFlat(roadBuf, this.mat.road);
+    addFlat(markBuf, this.mat.marking);
+
+    for (const [kind, buf] of Object.entries(wallBufs)) {
+      const m = new THREE.Mesh(buf.geometry(), this.mat.facade[kind]);
+      m.castShadow = m.receiveShadow = true;
+      group.add(m);
+    }
+    if (!roofBuf.empty) {
+      const m = new THREE.Mesh(roofBuf.geometry(), this.mat.roof);
+      m.castShadow = m.receiveShadow = true;
+      group.add(m);
+    }
+
+    // Props (instanced). Skip trees that would stand inside a building.
+    const goodTrees = trees.filter(([x, z]) => !this.insideBuilding(x, z));
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    if (lights.length) {
+      const im = new THREE.InstancedMesh(this.props.light, this.mat.light, lights.length);
+      lights.forEach(([x, z, rot], i) => im.setMatrixAt(i, m4.compose(new THREE.Vector3(x, 0, z), q.setFromAxisAngle(up, rot), new THREE.Vector3(1, 1, 1))));
+      im.castShadow = true;
+      group.add(im);
+    }
+    for (const [x, z] of lights) this.gridAdd(tile, { type: 'pole', x, z, r: 0.18 }, x - 1, z - 1, x + 1, z + 1);
+
+    // Trees are drawn by TreeField (level of detail around the car); here we just record them.
+    if (goodTrees.length) {
+      const palmy = this.origin.lat < 34.3; // palms in LA, Miami, Phoenix…; broadleaf elsewhere
+      const kit = getTreeKit();
+      const col = new THREE.Color();
+      for (const [x, z, sc, kind, h] of goodTrees) {
+        const v = palmy && h < (kind === 'street' ? 0.6 : 0.3) ? 3 : Math.floor(h * 997) % 3;
+        m4.compose(new THREE.Vector3(x, 0, z), q.setFromAxisAngle(up, h * 40), new THREE.Vector3(sc, sc * (0.9 + h * 0.25), sc));
+        col.setRGB(0.85 + h * 0.25, 0.9 + h * 0.15, 0.8 + h * 0.15);
+        tile.trees.push({ x, z, v, m: Float32Array.from(m4.elements), c: [col.r, col.g, col.b] });
+        this.gridAdd(tile, { type: 'tree', x, z, r: kit.variants[v].trunkR * sc }, x - 1, z - 1, x + 1, z + 1);
+      }
+    }
+  }
+
+  *lanes() {
+    for (const tile of this.tiles.values()) if (tile.state === 'ready') yield* tile.lanes;
+  }
+
+  // Lane endpoints within `r` metres of (x, z) — i.e. the roads that continue from a junction.
+  connections(x, z, r = 2.5) {
+    const out = [];
+    for (const it of this.nearby(x, z, r)) {
+      if (it.type === 'end' && it.lane.tile.state === 'ready' && Math.hypot(it.x - x, it.z - z) < r) out.push(it);
+    }
+    return out;
+  }
+
+  *trees() {
+    for (const tile of this.tiles.values()) if (tile.state === 'ready') yield* tile.trees;
+  }
+
+  addBuilding(tile, rings, h, minH, seed, colour, wallBufs, roofBuf) {
+    // Facade style by height, with some variety.
+    let kind;
+    if (h >= 60) kind = seed < 0.7 ? 'glass' : 'modern';
+    else if (h >= 25) kind = seed < 0.35 ? 'glass' : seed < 0.6 ? 'modern' : 'office';
+    else if (h >= 10) kind = seed < 0.45 ? 'brick' : seed < 0.8 ? 'office' : 'stucco';
+    else kind = seed < 0.55 ? 'stucco' : 'brick';
+    const buf = (wallBufs[kind] ??= new Buf(true));
+
+    const tint = new THREE.Color(colour && /^#?[0-9a-f]{6}$/i.test(colour) ? (colour[0] === '#' ? colour : `#${colour}`) : 0xffffff);
+    tint.lerp(new THREE.Color(1, 1, 1), 0.55);
+    const v = 0.85 + seed * 0.3;
+    const c = [Math.min(1, tint.r * v), Math.min(1, tint.g * v), Math.min(1, tint.b * v)];
+    const roofC = [0.75 + seed * 0.2, 0.75 + seed * 0.2, 0.76 + seed * 0.2];
+
+    const { u: RU, v: RV } = FACADE_REPEAT;
+    rings.forEach((ring, ri) => {
+      const A = signedArea(ring);
+      const outwardSign = (A > 0 ? 1 : -1) * (ri === 0 ? 1 : -1);
+      let perim = 0;
+      for (let i = 0; i < ring.length; i++) {
+        const [ax, az] = ring[i];
+        const [bx, bz] = ring[(i + 1) % ring.length];
+        const dx = bx - ax;
+        const dz = bz - az;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.01) continue;
+        const nx = (dz / len) * outwardSign;
+        const nz = (-dx / len) * outwardSign;
+        const u0 = perim / RU;
+        const u1 = (perim + len) / RU;
+        perim += len;
+        const v0 = minH / RV;
+        const v1 = h / RV;
+        // winding so the face points along (nx, nz)
+        const tri = -dz * nx + dx * nz >= 0;
+        const A0 = [ax, minH, az, u0, v0];
+        const B0 = [bx, minH, bz, u1, v0];
+        const B1 = [bx, h, bz, u1, v1];
+        const A1 = [ax, h, az, u0, v1];
+        const order = tri ? [A0, B0, B1, A0, B1, A1] : [A0, B1, B0, A0, A1, B1];
+        for (const p of order) buf.v(p[0], p[1], p[2], p[3], p[4], nx, 0, nz, c);
+      }
+    });
+
+    // Flat roof
+    const contour = rings[0].map(([x, z]) => new THREE.Vector2(x, z));
+    const holes = rings.slice(1).map((r) => r.map(([x, z]) => new THREE.Vector2(x, z)));
+    const all = contour.concat(...holes);
+    for (const t of THREE.ShapeUtils.triangulateShape(contour, holes)) {
+      const [a, b, d] = t.map((k) => all[k]);
+      const up = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) < 0; // y-up face in x/z
+      for (const p of up ? [a, b, d] : [a, d, b]) roofBuf.v(p.x, h, p.y, p.x / 12, p.y / 12, 0, 1, 0, roofC);
+    }
+
+    // Collision footprint (ground-level parts only)
+    if (minH < 2) {
+      const ring = rings[0];
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const [x, z] of ring) {
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minZ = Math.min(minZ, z);
+        maxZ = Math.max(maxZ, z);
+      }
+      this.gridAdd(tile, { type: 'building', ring, minX, maxX, minZ, maxZ }, minX, minZ, maxX, maxZ);
+    }
+  }
+}
+
+const ABORT = new Error('aborted');
+
+// Yield to the event loop without setTimeout's 4 ms clamp (or background-tab timer throttling).
+const yieldChannel = new MessageChannel();
+const yieldQueue = [];
+yieldChannel.port1.onmessage = () => yieldQueue.shift()?.();
+function yieldToBrowser() {
+  return new Promise((resolve) => {
+    yieldQueue.push(resolve);
+    yieldChannel.port2.postMessage(0);
+  });
+}

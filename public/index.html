@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CV Drive</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+        "pbf": "https://cdn.jsdelivr.net/npm/pbf@4.0.1/+esm",
+        "@mapbox/vector-tile": "https://cdn.jsdelivr.net/npm/@mapbox/vector-tile@2.0.3/+esm"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="scene"></div>
+
+  <section class="panel" id="vehicle-panel">
+    <div class="brand">CV<span>DRIVE</span></div>
+    <div class="row"><label>Vehicle</label><span id="vin" class="mono"></span></div>
+    <div class="row"><label>Ignition</label><span id="ignition" class="pill off">OFF</span></div>
+    <div class="row"><label>Trip</label><span id="trip" class="mono">—</span></div>
+    <div class="row"><label>Trip dist</label><span id="trip-dist">—</span></div>
+    <div class="row"><label>Trip time</label><span id="trip-time">—</span></div>
+    <div class="row"><label>Odometer</label><span id="odo" class="mono"></span></div>
+    <hr />
+    <div class="row"><label>GPS</label><span id="gps-fix"></span></div>
+    <div class="row"><label>Lat / Lon</label><span id="latlon" class="mono"></span></div>
+    <div class="row"><label>Heading</label><span id="heading"></span></div>
+    <div class="row"><label>Road</label><span id="road"></span></div>
+    <hr />
+    <div class="row"><label>Tyres FL FR/RL RR</label><span id="tires" class="mono"></span></div>
+    <div class="row"><label>Fuel</label><span id="fuel"></span></div>
+    <div class="row"><label>Coolant · Batt · Load</label><span id="engine"></span></div>
+    <div class="row"><label>Damage</label><span id="damage"></span></div>
+    <div class="row"><label>Idle</label><span id="idle">—</span></div>
+    <div class="row"><label>PTO</label><span id="pto" class="pill off">off</span></div>
+  </section>
+
+  <section class="panel" id="world-panel">
+    <label class="title">Drive anywhere in the US</label>
+    <select id="preset"></select>
+    <form id="search">
+      <input id="search-input" placeholder="Address, city or ZIP…" autocomplete="off" />
+      <button type="submit">Go</button>
+    </form>
+    <button id="camera-btn" type="button" title="Drag the view to look around · scroll to zoom · V or double-click resets">📷 Chase (C)</button>
+    <button id="reset-btn" type="button" title="Start over with a brand-new vehicle">↺ Reset vehicle</button>
+    <hr />
+    <div class="row"><label>Collector</label><span id="link" class="pill off">offline</span></div>
+    <div class="row"><label>Sent</label><span id="sent">0</span></div>
+    <div class="row"><label>Queued</label><span id="queued">0</span></div>
+    <ul id="event-log"></ul>
+  </section>
+
+  <div id="minimap-wrap">
+    <div id="minimap"></div>
+    <div id="minimap-car"></div>
+  </div>
+
+  <div id="limit-sign" class="hidden"><small>SPEED<br />LIMIT</small><b id="limit-value">25</b></div>
+  <section id="speedo">
+    <div id="gear">P</div>
+    <div id="speed">0</div>
+    <div class="unit">MPH</div>
+    <div id="rpm-bar"><div id="rpm-fill"></div></div>
+    <div id="rpm-label">0 RPM</div>
+  </section>
+
+  <div id="help">
+    <span><kbd>I</kbd> ignition</span>
+    <span><kbd>W</kbd> gas</span>
+    <span><kbd>S</kbd> brake / reverse</span>
+    <span><kbd>A</kbd><kbd>D</kbd> steer</span>
+    <span><kbd>Space</kbd> hard brake</span>
+    <span><kbd>Shift</kbd> boost</span>
+    <span><kbd>C</kbd> camera</span>
+    <span><kbd>Drag</kbd><kbd>Q</kbd><kbd>E</kbd> look</span>
+    <span><kbd>B</kbd> look back</span>
+    <span><kbd>V</kbd> reset view</span>
+    <span><kbd>P</kbd> PTO</span>
+    <span><kbd>R</kbd> repair</span>
+    <span><kbd>F</kbd> refuel</span>
+    <span><kbd>T</kbd> tyre leak</span>
+    <span><kbd>M</kbd> sound</span>
+  </div>
+
+  <div id="start-hint" class="hidden">Press <kbd>I</kbd> to start the engine</div>
+  <div id="toast"></div>
+  <div id="model-status">Loading car model…</div>
+  <div id="loading"><div><div class="spinner"></div><span id="loading-text">Loading map data…</span></div></div>
+  <div id="attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors · <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> · OpenMapTiles · Car: <a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CarConcept" target="_blank" rel="noopener">Car Concept</a> (Khronos, CC-BY 4.0)</div>
+
+  <script type="module" src="game.js"></script>
+</body>
+</html>
