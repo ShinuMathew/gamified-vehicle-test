@@ -708,7 +708,11 @@ function updatePhysics(dt, worldReady) {
   state.brake = approach(state.brake, down ? 1 : 0, dt * (down ? 2.5 : 6));
   // An under-inflated tyre on one side gives a gentle pull towards it (correctable with A/D).
   const steerTarget = (left ? 1 : 0) - (right ? 1 : 0) + (Math.abs(state.speed) > 2 ? -signals.pull * 0.05 : 0);
-  state.steer = approach(state.steer, steerTarget, dt * (steerTarget ? 2.2 : 4));
+  // Progressive steering: input builds gradually (slower at speed) so a tap is a small correction and a
+  // held key is a full turn; letting go re-centres quickly.
+  const spd = Math.abs(state.speed);
+  const steerRate = steerTarget ? 0.9 + 1.8 / (1 + spd / 8) : 3.5;
+  state.steer = approach(state.steer, steerTarget, dt * steerRate);
 
   const v = state.speed;
   const dir = Math.sign(v);
@@ -746,7 +750,10 @@ function updatePhysics(dt, worldReady) {
   if (!state.throttle && !reversing && Math.abs(nv) < 0.25) nv = 0;
 
   // Bicycle-model steering; less lock at speed, more with the hard brake.
-  const steerMax = (0.55 / (1 + speedAbs / 12)) * (hard ? 1.6 : 1);
+  // Grip-limited steering: full input never asks the tyres for more than ~0.5 g sideways (0.75 g with
+  // the hand/hard brake for tighter turns). At walking pace the wheels can reach full lock (~34°).
+  const latMax = (hard ? 0.75 : 0.5) * 9.81;
+  const steerMax = speedAbs > 0.5 ? Math.min(0.6, Math.atan((P.wheelbase * latMax) / (speedAbs * speedAbs))) : 0.6;
   state.steerAngle = state.steer * steerMax; // road-wheel angle (rad) — what the front wheels show
   const yaw = (nv * Math.tan(state.steerAngle)) / P.wheelbase;
   state.yawRate = yaw;
@@ -882,7 +889,7 @@ let shake = 0;
 // ---------------------------------------------------------------------------
 const UP = new THREE.Vector3(0, 1, 0);
 const VIEW_DEFAULT = { yaw: 0, pitch: 0.17, dist: 6.6, lookYaw: 0, lookPitch: 0, zoom: 1 };
-const view = { ...VIEW_DEFAULT, dragging: false };
+const view = { ...VIEW_DEFAULT, dragging: false, lastInput: 0 };
 
 function resetView(announce = true) {
   Object.assign(view, VIEW_DEFAULT);
@@ -898,6 +905,7 @@ function resetView(announce = true) {
   canvas.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     view.dragging = true;
+    view.lastInput = performance.now();
     lastX = e.clientX;
     lastY = e.clientY;
     canvas.setPointerCapture(e.pointerId);
@@ -905,6 +913,7 @@ function resetView(announce = true) {
   });
   canvas.addEventListener('pointermove', (e) => {
     if (!view.dragging) return;
+    view.lastInput = performance.now();
     const dx = e.clientX - lastX;
     const dy = e.clientY - lastY;
     lastX = e.clientX;
@@ -951,6 +960,15 @@ function updateCamera(dt, now) {
 
   // Keyboard orbit (Q/E) and look-back (hold B).
   const orbitKeys = (held('KeyE') ? 1 : 0) - (held('KeyQ') ? 1 : 0);
+  if (orbitKeys || view.dragging) view.lastInput = now;
+  // While driving, a camera you've swung round drifts back behind the car ~2.5 s after you let go,
+  // so the view doesn't stay skewed. Parked, it stays exactly where you put it (V resets instantly).
+  if (speed > 3 && now - view.lastInput > 2500) {
+    const settle = Math.exp(-dt * 1.2);
+    view.yaw = Math.atan2(Math.sin(view.yaw), Math.cos(view.yaw)) * settle;
+    view.lookYaw *= settle;
+    view.lookPitch *= settle;
+  }
   if (orbitKeys) {
     if (cameraMode === 'chase') view.yaw += orbitKeys * dt * 1.6;
     else view.lookYaw = THREE.MathUtils.clamp(view.lookYaw - orbitKeys * dt * 1.6, -2.6, 2.6);
