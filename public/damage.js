@@ -165,7 +165,7 @@ export class Smoke {
       p.s.position.y += p.vy * dt;
       p.s.position.z += p.vz * dt;
       p.s.scale.setScalar(0.6 + t * 3.2);
-      p.s.material.opacity = 0.26 * (1 - t) * Math.min(1, t * 6); // thin, fades in and out
+      p.s.material.opacity = 0.12 * (1 - t) * Math.min(1, t * 6); // wispy, fades in and out
     }
   }
 }
