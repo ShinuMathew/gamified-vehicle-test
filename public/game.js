@@ -136,7 +136,9 @@ const gps = {
   get accuracy() {
     return +(this.hdop * 2.4).toFixed(1);
   },
-  step(now) {
+  // speed (m/s): below 0.5 m/s the receiver's static-hold filter pins the reported position, as real
+  // automotive GNSS modules do, so a parked car doesn't wander. Satellites/HDOP still vary.
+  step(now, speed = 1) {
     if (now > this.degradedUntil && Math.random() < 0.006) this.degradedUntil = now + 4000 + Math.random() * 8000;
     const degraded = now < this.degradedUntil;
     const target = degraded ? 3 + Math.floor(Math.random() * 3) : 9 + Math.floor(Math.random() * 5);
@@ -144,6 +146,7 @@ const gps = {
     this.fix = this.sats >= 4 ? '3D' : this.sats === 3 ? '2D' : 'none';
     this.hdop = +((0.6 + (14 - this.sats) * 0.14 + Math.random() * 0.2) * (degraded ? 2.6 : 1)).toFixed(2);
     this.signal = Math.round(28 + this.sats * 1.2 + Math.random() * 4);
+    if (speed < 0.5) return; // static hold
     const g = () => (Math.random() + Math.random() + Math.random() - 1.5) * 1.4;
     this.nN = this.nN * 0.7 + g() * this.accuracy * 0.3;
     this.nE = this.nE * 0.7 + g() * this.accuracy * 0.3;
@@ -734,7 +737,10 @@ function updatePhysics(dt, worldReady) {
 
   let nv = v + a * dt;
   if ((v > 0 && nv < 0) || (v < 0 && nv > 0)) nv = 0;
-  if (!drive && Math.abs(nv) < 0.05) nv = 0;
+  // Static friction: without throttle (or S held to reverse from a stop) a slow car settles to rest
+  // instead of creeping forever below the rolling-resistance threshold.
+  const reversing = state.brake > 0 && drive && v <= 0.3;
+  if (!state.throttle && !reversing && Math.abs(nv) < 0.25) nv = 0;
 
   // Bicycle-model steering; less lock at speed, more with the hard brake.
   const steerMax = (0.55 / (1 + speedAbs / 12)) * (hard ? 1.6 : 1);
@@ -749,11 +755,11 @@ function updatePhysics(dt, worldReady) {
   const fz = -Math.cos(h);
 
   // Bumper probes (centre and both corners) stop the car at walls, trees, poles and people.
-  if (worldReady && Math.abs(nv) > 0.05) {
+  if (worldReady && Math.abs(dist) > 1e-6) {
     const reach = Math.sign(nv) * car.halfLength + dist;
     const sgn = Math.sign(nv);
     let hit = null;
-    for (const o of [-0.85, 0, 0.85]) {
+    for (const o of [-0.97, -0.5, 0, 0.5, 0.97]) { // across the full body width
       const px = localX + fx * reach - fz * o;
       const pz = localZ + fz * reach + fx * o;
       const base = { side: o, front: nv > 0 };
@@ -773,8 +779,26 @@ function updatePhysics(dt, worldReady) {
       if (hit.object === 'pedestrian' && hit.knocked) {
         nv *= 0.93; // a ~75 kg person barely slows a ~1.6 t car
       } else {
-        nv = -0.15 * nv;
+        nv = Math.abs(nv) > 2 ? -0.15 * nv : 0; // bounce off hard hits, stop dead on a gentle push
         dist = 0;
+      }
+    }
+
+    // Side panels: block any move that would push a flank point into a building (scraping along a
+    // wall, or the body swinging in while turning). Moves that get out of a building are allowed.
+    if (dist !== 0) {
+      const nx = localX + fx * dist;
+      const nz = localZ + fz * dist;
+      for (const lon of [-car.halfLength * 0.6, car.halfLength * 0.6]) {
+        for (const lat of [-1.0, 1.0]) {
+          const wasIn = world.hitObstacle(localX + fx * lon - fz * lat, localZ + fz * lon + fx * lat, 0) === 'building';
+          const willBe = world.hitObstacle(nx + fx * lon - fz * lat, nz + fz * lon + fx * lat, 0) === 'building';
+          if (willBe && !wasIn) {
+            onCollision(nv, { object: 'building', side: lat, front: lon > 0 });
+            nv = 0;
+            dist = 0;
+          }
+        }
       }
     }
   }
@@ -1271,7 +1295,7 @@ function frame(now) {
   }
   if (now - lastSample >= SAMPLE_MS) {
     lastSample = now;
-    gps.step(now);
+    gps.step(now, Math.abs(state.speed));
     if (state.ignition) telem.emit('location', snapshot(), trip?.id ?? null);
     else if (now - lastHeartbeat >= HEARTBEAT_MS) {
       lastHeartbeat = now;
