@@ -8,6 +8,7 @@ import Pbf from 'pbf';
 import { VectorTile, classifyRings } from '@mapbox/vector-tile';
 import { getTextures, FACADE_REPEAT } from './textures.js';
 import { getTreeKit } from './trees.js';
+import { PARKED_MIX, pickPaint } from './vehicles.js';
 
 export const M_PER_DEG = 111_320;
 const Z = 14;
@@ -29,6 +30,42 @@ const SIDEWALK_W = 3.5;
 const WHITE = [0.92, 0.92, 0.9];
 const YELLOW = [0.93, 0.72, 0.18];
 
+// Lateral offset (m, to the right of travel) of the driving line on a road. Two-way streets with kerbside
+// parking keep traffic clear of the parked cars.
+export function laneCenterOffset(hw, oneway, parking) {
+  if (oneway) return 0;
+  return parking ? Math.max(1.4, hw - 3.25) : hw * 0.5;
+}
+
+// ---------------------------------------------------------------------------
+// Traffic signals (inferred: junctions where 2+ tertiary-or-bigger roads meet)
+// Two phases share a 34 s cycle: A green 0–13 s, amber 13–16, all-red 16–17; B green 17–30, amber 30–33,
+// all-red 33–34. Each junction has its own offset so the city isn't in lock-step.
+// ---------------------------------------------------------------------------
+const SIGNAL_CLASSES = new Set(['trunk', 'primary', 'secondary', 'tertiary']);
+export const SIGNAL_CYCLE = 34;
+
+// Which phase a direction of travel (dx, dz) belongs to at junction j.
+export function signalAxis(j, dx, dz) {
+  const a = Math.atan2(dx, dz);
+  return Math.abs(Math.cos(a - j.axisA)) > Math.SQRT1_2 ? 'A' : 'B';
+}
+
+export function signalState(j, axis, tSec) {
+  const t = (((tSec + j.offset) % SIGNAL_CYCLE) + SIGNAL_CYCLE) % SIGNAL_CYCLE;
+  if (axis === 'A') return t < 13 ? 'green' : t < 16 ? 'amber' : 'red';
+  return t >= 17 && t < 30 ? 'green' : t >= 30 && t < 33 ? 'amber' : 'red';
+}
+
+// Half-width of the part of a road that's driven on (kerbside parking takes ~2.2 m each side).
+export function drivableHalfWidth(hw, parking) {
+  return parking ? Math.max(1.8, hw - 2.2) : hw;
+}
+
+const KERB_H = 0.15;
+const KERB_W = 0.3;
+const PARK_OFF = 1.05; // parked car centre, inwards from the kerb
+
 // Default US posted limits by road class (OpenMapTiles carries no maxspeed tag).
 export function speedLimitMph(cls, ramp = false) {
   if (ramp) return 35;
@@ -37,8 +74,8 @@ export function speedLimitMph(cls, ramp = false) {
 
 export function roadHalfWidth(cls, oneway, ramp) {
   if (ramp) return 2.9;
-  if (oneway) return ({ motorway: 5.8, trunk: 5.8, primary: 5.4, secondary: 5.2, tertiary: 4.6, minor: 3.6, service: 2.4 }[cls] ?? 3);
-  return ({ motorway: 7.5, trunk: 7, primary: 7, secondary: 6.2, tertiary: 5.2, minor: 4, service: 2.4, raceway: 5, busway: 3.5 }[cls] ?? 3);
+  if (oneway) return ({ motorway: 5.8, trunk: 5.8, primary: 5.4, secondary: 5.2, tertiary: 5.2, minor: 4.8, service: 2.4 }[cls] ?? 3);
+  return ({ motorway: 7.5, trunk: 7, primary: 7, secondary: 6.2, tertiary: 5.6, minor: 5, service: 2.4, raceway: 5, busway: 3.5 }[cls] ?? 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +334,39 @@ function ribbon(buf, line, hw, planar = 0) {
   }
 }
 
+// Raised kerb on both edges of a road between s0 and s1: a vertical face towards the road and a top.
+function kerb(buf, line, s0, s1, hw) {
+  const { pts, cum, nrm } = line;
+  s0 = Math.max(0, s0);
+  s1 = Math.min(line.length, s1);
+  if (s1 - s0 < 0.5) return;
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (cum[i + 1] <= s0 || cum[i] >= s1) continue;
+    const L = cum[i + 1] - cum[i] || 1;
+    const ta = (Math.max(s0, cum[i]) - cum[i]) / L;
+    const tb = (Math.min(s1, cum[i + 1]) - cum[i]) / L;
+    const [nx, nz] = nrm[i];
+    const ax = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * ta;
+    const az = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * ta;
+    const bx = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * tb;
+    const bz = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * tb;
+    for (const sd of [1, -1]) {
+      const o1 = sd * hw;
+      const o2 = sd * (hw + KERB_W);
+      const A1 = [ax + nx * o1, az + nz * o1];
+      const B1 = [bx + nx * o1, bz + nz * o1];
+      const A2 = [ax + nx * o2, az + nz * o2];
+      const B2 = [bx + nx * o2, bz + nz * o2];
+      const fnx = -nx * sd;
+      const fnz = -nz * sd;
+      // face towards the road
+      for (const [p, y] of [[A1, 0], [B1, 0], [B1, KERB_H], [A1, 0], [B1, KERB_H], [A1, KERB_H]]) buf.v(p[0], y, p[1], p[0] / 2, y, fnx, 0, fnz);
+      // top
+      for (const p of [A1, B1, B2, A1, B2, A2]) buf.v(p[0], KERB_H, p[1], p[0] / 2, p[1] / 2, 0, 1, 0);
+    }
+  }
+}
+
 function disc(buf, x, z, r, uvScale, segs = 20) {
   for (let i = 0; i < segs; i++) {
     const a0 = (i / segs) * Math.PI * 2;
@@ -357,6 +427,7 @@ export class World {
         ]),
       ),
       light: new THREE.MeshStandardMaterial({ color: 0x4a4f55, roughness: 0.5, metalness: 0.6 }),
+      kerb: new THREE.MeshStandardMaterial({ color: 0xc9c4ba, roughness: 0.9, side: THREE.DoubleSide }),
     };
   }
 
@@ -560,6 +631,14 @@ export class World {
   // What (if anything) the point (x, z) runs into: 'building', 'tree' or 'pole'. `pad` widens round obstacles.
   hitObstacle(x, z, pad = 0) {
     for (const it of this.nearby(x, z, 1.5)) {
+      if (it.type === 'parked') {
+        const rx = x - it.x;
+        const rz = z - it.z;
+        const along = rx * it.fx + rz * it.fz;
+        const lat = -rx * it.fz + rz * it.fx;
+        if (Math.abs(along) < it.hl + pad * 0.5 && Math.abs(lat) < it.hw + pad * 0.5) return 'parked_vehicle';
+        continue;
+      }
       if (it.type === 'tree' || it.type === 'pole') {
         if (Math.hypot(x - it.x, z - it.z) < it.r + pad) return it.type;
       } else if (it.type === 'building') {
@@ -648,6 +727,40 @@ export class World {
       }
     }
 
+    // ---- Traffic signals: arms (outgoing directions) per junction, then pick signalised ones ----
+    for (const road of roads) {
+      const pts = road.line.pts;
+      for (const { idx, node } of road.nodes) {
+        if (node.deg < 3) continue;
+        node.arms ??= [];
+        const push = (k) => {
+          const dx = pts[k][0] - pts[idx][0];
+          const dz = pts[k][1] - pts[idx][1];
+          const l = Math.hypot(dx, dz) || 1;
+          node.arms.push({ ox: dx / l, oz: dz / l, cls: road.cls, hw: road.hw });
+        };
+        if (idx > 0) push(idx - 1);
+        if (idx < pts.length - 1) push(idx + 1);
+      }
+    }
+    tile.signals = [];
+    for (const node of nodes.values()) {
+      if (!node.arms || node.arms.length < 3) continue;
+      const major = node.arms.filter((a) => SIGNAL_CLASSES.has(a.cls));
+      if (major.length < 2) continue;
+      const j = {
+        x: node.x,
+        z: node.z,
+        r: node.hw + 1.5,
+        axisA: Math.atan2(major[0].ox, major[0].oz),
+        offset: hash(Math.floor(node.x * 31 + node.z * 17)) * SIGNAL_CYCLE,
+        arms: node.arms,
+      };
+      node.signal = j;
+      tile.signals.push(j);
+      this.gridAdd(tile, { type: 'signal', j }, j.x - j.r - 3, j.z - j.r - 3, j.x + j.r + 3, j.z + j.r + 3);
+    }
+
     // ---- Road names ----
     if (L.transportation_name) {
       const layer = L.transportation_name;
@@ -672,24 +785,28 @@ export class World {
     const junctionBuf = new Buf();
     const sideBuf = new Buf();
     const markBuf = new Buf(true);
+    const kerbBuf = new Buf();
+    const parked = [];
     const lights = [];
     const trees = [];
 
     for (const road of roads) {
       const { line, hw, cls } = road;
       const { pts } = line;
+      const sidewalk = SIDEWALK.has(cls) && !road.ramp;
+      const parking = sidewalk && (cls === 'minor' || cls === 'tertiary') && line.length > 20;
       // index for queries
       for (let j = 0; j < pts.length - 1; j++) {
-        const s = { type: 'road', cls, hw, oneway: road.oneway, ax: pts[j][0], az: pts[j][1], bx: pts[j + 1][0], bz: pts[j + 1][1] };
+        const s = { type: 'road', cls, hw, oneway: road.oneway, parking, ax: pts[j][0], az: pts[j][1], bx: pts[j + 1][0], bz: pts[j + 1][1] };
         this.gridAdd(tile, s, Math.min(s.ax, s.bx) - hw, Math.min(s.az, s.bz) - hw, Math.max(s.ax, s.bx) + hw, Math.max(s.az, s.bz) + hw);
       }
       ribbon(roadBuf, line, hw);
-      const sidewalk = SIDEWALK.has(cls) && !road.ramp;
       if (sidewalk) ribbon(sideBuf, line, hw + SIDEWALK_W, 6);
       if (sidewalk && line.length > 25) tile.walkways.push({ line, hw, tile });
       // Drivable lanes for traffic, with their endpoints indexed so cars can route between roads.
       if (cls !== 'service' && cls !== 'track' && line.length > 4) {
-        const lane = { line, hw, oneway: road.oneway, cls, tile };
+        const lane = { line, hw, oneway: road.oneway, cls, tile, parking };
+        lane.signals = road.nodes.filter((n) => n.node.signal).map((n) => ({ s: line.cum[n.idx], j: n.node.signal }));
         tile.lanes.push(lane);
         for (const atStart of [true, false]) {
           const [ex, ez] = pts[atStart ? 0 : pts.length - 1];
@@ -726,6 +843,32 @@ export class World {
           spans.splice(k, 1, ...[[s0, a], [b, s1]].filter(([u, v]) => v - u > 0.5));
         }
       }
+      if (sidewalk) {
+        for (const [a, b] of spans) kerb(kerbBuf, line, a, b, hw);
+      }
+      if (parking) {
+        for (const [a, b] of spans) {
+          for (let s0 = a + 4.5; s0 < b - 4.5; s0 += 6.2) {
+            for (const sd of [1, -1]) {
+              const [px, pz, i] = pointAt(line, s0);
+              const hh = hash(Math.floor(px * 13.7 + pz * 7.1 + sd * 3));
+              if (hh > 0.55) continue; // ~55 % of kerb spaces taken
+              const [nx, nz] = line.nrm[i];
+              const o = sd * (hw - PARK_OFF);
+              const seg = line.pts;
+              let tx = seg[i + 1][0] - seg[i][0];
+              let tz = seg[i + 1][1] - seg[i][1];
+              const tl = Math.hypot(tx, tz) || 1;
+              tx = (tx / tl) * sd; // cars face the direction of travel on their side
+              tz = (tz / tl) * sd;
+              const x = px + nx * o;
+              const z = pz + nz * o;
+              const type = PARKED_MIX(hash(Math.floor(px * 3.3 + pz * 5.9 + sd)));
+              parked.push({ x, z, fx: tx, fz: tz, type, color: type === 'taxi' ? 0xf2b705 : pickPaint(hash(Math.floor(px * 9.1 - pz * 2.7 + sd * 11))) });
+            }
+          }
+        }
+      }
       const solid = (off, w, color) => spans.forEach(([a, b]) => stripe(markBuf, line, a, b, off, w, color));
       const dashed = (off, w, color) =>
         spans.forEach(([a, b]) => {
@@ -738,8 +881,9 @@ export class World {
           solid(-0.17, 0.12, YELLOW);
         }
         if (road.oneway) {
-          const lanes = Math.max(1, Math.round((2 * hw) / 3.6));
-          for (let k = 1; k < lanes; k++) dashed(-hw + (k * 2 * hw) / lanes, 0.13, WHITE);
+          const eff = drivableHalfWidth(hw, parking);
+          const lanes = Math.max(1, Math.round((2 * eff) / 3.6));
+          for (let k = 1; k < lanes; k++) dashed(-eff + (k * 2 * eff) / lanes, 0.13, WHITE);
         } else if (CENTER_LINE.has(cls)) {
           const lanes = Math.max(1, Math.floor(hw / 3.4));
           for (let k = 1; k < lanes; k++) {
@@ -877,6 +1021,24 @@ export class World {
     addFlat(junctionBuf, this.mat.junction);
     addFlat(roadBuf, this.mat.road);
     addFlat(markBuf, this.mat.marking);
+    if (!kerbBuf.empty) {
+      const m = new THREE.Mesh(kerbBuf.geometry(), this.mat.kerb);
+      m.receiveShadow = true;
+      group.add(m);
+    }
+    // Keep parked cars that don't touch a building (narrow real streets are widened to standard widths),
+    // register them as obstacles; ParkedField draws the ones near the car.
+    if (tile.signals.length) this.buildSignals(tile, group);
+
+    tile.parked = parked.filter((p) => {
+      for (const [a, b] of [[2.4, 0.95], [2.4, -0.95], [-2.4, 0.95], [-2.4, -0.95], [0, 0]]) {
+        if (this.insideBuilding(p.x + p.fx * a - p.fz * b, p.z + p.fz * a + p.fx * b)) return false;
+      }
+      return true;
+    });
+    for (const p of tile.parked) {
+      this.gridAdd(tile, { type: 'parked', x: p.x, z: p.z, fx: p.fx, fz: p.fz, hl: 2.45, hw: 0.98 }, p.x - 2.6, p.z - 2.6, p.x + 2.6, p.z + 2.6);
+    }
 
     for (const [kind, buf] of Object.entries(wallBufs)) {
       const m = new THREE.Mesh(buf.geometry(), this.mat.facade[kind]);
@@ -928,6 +1090,84 @@ export class World {
       if (it.type === 'end' && it.lane.tile.state === 'ready' && Math.hypot(it.x - x, it.z - z) < r) out.push(it);
     }
     return out;
+  }
+
+  // Signalised junctions within r metres of (x, z).
+  signalsNear(x, z, r = 30) {
+    const out = [];
+    for (const it of this.nearby(x, z, r)) if (it.type === 'signal' && it.j && !out.includes(it.j)) out.push(it.j);
+    return out;
+  }
+
+  // Signal heads: a pole + housing on the near-right corner of each approach, with three lamps whose
+  // colours are refreshed from the junction's phase (updateSignals).
+  buildSignals(tile, group) {
+    const heads = [];
+    for (const j of tile.signals) {
+      for (const arm of j.arms) {
+        // Traffic approaches along -arm (its right-hand side is (arm.oz, -arm.ox)). As in the US, the head
+        // stands on the far-right corner across the junction, facing the approaching drivers.
+        const rx = arm.oz;
+        const rz = -arm.ox;
+        const x = j.x - arm.ox * (j.r + 0.5) + rx * (arm.hw + 0.9);
+        const z = j.z - arm.oz * (j.r + 0.5) + rz * (arm.hw + 0.9);
+        heads.push({ x, z, face: Math.atan2(arm.ox, arm.oz), j, axis: signalAxis(j, -arm.ox, -arm.oz) });
+        this.gridAdd(tile, { type: 'pole', x, z, r: 0.15 }, x - 1, z - 1, x + 1, z + 1);
+      }
+    }
+    if (!heads.length) return;
+    const kit = (this.signalKit ??= {
+      pole: new THREE.CylinderGeometry(0.07, 0.09, 3.6, 8).translate(0, 1.8, 0),
+      head: new THREE.BoxGeometry(0.34, 0.95, 0.24).translate(0, 3.95, 0),
+      lens: new THREE.CircleGeometry(0.11, 14),
+      metal: new THREE.MeshStandardMaterial({ color: 0x2b2e33, roughness: 0.6, metalness: 0.4 }),
+      housing: new THREE.MeshStandardMaterial({ color: 0x1c1f12, roughness: 0.7 }),
+      lensMat: new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }),
+    });
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    const one = new THREE.Vector3(1, 1, 1);
+    const poles = new THREE.InstancedMesh(kit.pole, kit.metal, heads.length);
+    const housings = new THREE.InstancedMesh(kit.head, kit.housing, heads.length);
+    const lenses = new THREE.InstancedMesh(kit.lens, kit.lensMat, heads.length * 3);
+    lenses.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(heads.length * 9), 3);
+    const lensInfo = [];
+    heads.forEach((h, i) => {
+      q.setFromAxisAngle(up, h.face);
+      m4.compose(new THREE.Vector3(h.x, 0, h.z), q, one);
+      poles.setMatrixAt(i, m4);
+      housings.setMatrixAt(i, m4);
+      ['red', 'amber', 'green'].forEach((color, k) => {
+        const local = new THREE.Matrix4().makeTranslation(0, 4.25 - k * 0.3, 0.125);
+        lenses.setMatrixAt(i * 3 + k, m4.clone().multiply(local));
+        lensInfo.push({ j: h.j, axis: h.axis, color });
+      });
+    });
+    for (const im of [poles, housings, lenses]) im.computeBoundingSphere();
+    poles.castShadow = housings.castShadow = true;
+    group.add(poles, housings, lenses);
+    tile.signalLenses = { mesh: lenses, info: lensInfo };
+  }
+
+  // Light the lamps for the current phase of every loaded signal.
+  updateSignals(tSec) {
+    const LIT = { red: [1, 0.12, 0.1], amber: [1, 0.6, 0.05], green: [0.2, 1, 0.45] };
+    const DIM = [0.08, 0.08, 0.07];
+    for (const tile of this.tiles.values()) {
+      const L = tile.signalLenses;
+      if (tile.state !== 'ready' || !L) continue;
+      const arr = L.mesh.instanceColor.array;
+      L.info.forEach((info, i) => {
+        const on = signalState(info.j, info.axis, tSec) === info.color;
+        arr.set(on ? LIT[info.color] : DIM, i * 3);
+      });
+      L.mesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  *parked() {
+    for (const tile of this.tiles.values()) if (tile.state === 'ready' && tile.parked) yield* tile.parked;
   }
 
   *trees() {

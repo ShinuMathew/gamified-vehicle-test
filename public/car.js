@@ -30,10 +30,14 @@ const _yAxis = new THREE.Vector3(0, 1, 0);
 export class Car {
   constructor(color = 0xb3261e) {
     this.group = new THREE.Group();
+    // Sprung mass: the body rolls and pitches on its suspension; the car group itself stays level.
+    this.sprung = new THREE.Group();
+    this.group.add(this.sprung);
+    this.susp = { roll: 0, rollV: 0, pitch: 0, pitchV: 0 };
     this.exterior = new THREE.Group();
     this.shared = new THREE.Group(); // visible in every view (hood, mirrors)
     this.interior = new THREE.Group();
-    this.group.add(this.exterior, this.shared, this.interior);
+    this.sprung.add(this.exterior, this.shared, this.interior);
     this.driverEye = new THREE.Vector3(-0.37, 1.24, 0.22);
     this.halfLength = 2.4;
     this.wheels = [];
@@ -237,7 +241,7 @@ export class Car {
     const holder = new THREE.Group();
     holder.rotation.y = Math.PI;
     holder.add(root);
-    this.group.add(holder);
+    this.sprung.add(holder);
     this.model = holder;
     this.wheels = wheels;
 
@@ -289,7 +293,7 @@ export class Car {
       }
     });
 
-    this.group.add(holder);
+    this.sprung.add(holder);
     this.model = holder;
     this.halfLength = length / 2;
     this.group.updateMatrixWorld(true);
@@ -377,8 +381,23 @@ export class Car {
     this.clusterTex.needsUpdate = true;
   }
 
-  update(s) {
+  update(s, dt = 1 / 60) {
     this.group.rotation.y = (-s.heading * Math.PI) / 180;
+
+    // Suspension: spring-damper towards roll (outward in turns) and pitch (nose dives under braking,
+    // squats under acceleration). ~1.2 Hz, slightly under-damped so it settles with a small bounce.
+    const latG = (s.speed * (s.yawRate || 0)) / 9.81;
+    const rollTarget = THREE.MathUtils.clamp(-latG * 0.055, -0.06, 0.06);
+    const pitchTarget = THREE.MathUtils.clamp((s.accel || 0) * 0.0045, -0.045, 0.03);
+    const k = 55;
+    const c = 10;
+    const h = Math.min(dt, 1 / 30);
+    const su = this.susp;
+    su.rollV += (k * (rollTarget - su.roll) - c * su.rollV) * h;
+    su.roll += su.rollV * h;
+    su.pitchV += (k * (pitchTarget - su.pitch) - c * su.pitchV) * h;
+    su.pitch += su.pitchV * h;
+    this.sprung.rotation.set(su.pitch, 0, su.roll);
     for (const w of this.wheels) {
       // Front wheels show the actual road-wheel angle from the physics (less lock at speed), max ~34°.
       const angle = THREE.MathUtils.clamp(s.steerAngle ?? s.steer * 0.55, -0.6, 0.6);

@@ -59,6 +59,7 @@ export function makeFormatter({ color = true } = {}) {
     refuel: (s) => c.green(s),
     vehicle_repaired: (s) => c.green(s),
     vehicle_reset: (s) => c.bold(c.magenta(s)),
+    red_light_violation: (s) => c.bold(c.red(s)),
   };
 
   const ICON = {
@@ -66,7 +67,7 @@ export function makeFormatter({ color = true } = {}) {
     location: '•', heartbeat: '♡', harsh_braking: '!', harsh_acceleration: '!', collision: '✖',
     harsh_cornering: '↻', speeding_start: '▲', speeding_end: '▽', long_idle_start: '⏱', long_idle_end: '⏱',
     pto_engaged: '⚙', pto_disengaged: '⚙', tire_pressure_low: '◎', low_fuel: '⛽', engine_overheat: '♨',
-    refuel: '⛽', vehicle_repaired: '✓', vehicle_reset: '↺',
+    refuel: '⛽', vehicle_repaired: '✓', vehicle_reset: '↺', red_light_violation: '🚦',
   };
 
   function locationPart(d) {

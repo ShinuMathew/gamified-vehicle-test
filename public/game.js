@@ -1,13 +1,15 @@
 import * as THREE from 'three';
 import { Car } from './car.js';
-import { World, speedLimitMph } from './world.js';
+import { World, speedLimitMph, laneCenterOffset, signalState, signalAxis } from './world.js';
 import { setMaxAnisotropy, getTextures } from './textures.js';
 import { TelemetryClient, uuid } from './telemetry.js';
 import { Pedestrians } from './peds.js';
 import { TreeField } from './trees.js';
 import { Traffic } from './traffic.js';
+import { ParkedField } from './vehicles.js';
 import { DamageModel, Smoke } from './damage.js';
 import { VehicleSignals } from './signals.js';
+import { SkidMarks } from './skids.js';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -87,7 +89,8 @@ const vehicleId =
     return v;
   })();
 
-const savedPos = store.get(`cv_pos_${vehicleId}`, null);
+const validPos = (p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon) && Math.abs(p.lat) <= 85 && Math.abs(p.lon) <= 180;
+const savedPos = validPos(store.get(`cv_pos_${vehicleId}`, null)) ? store.get(`cv_pos_${vehicleId}`, null) : null;
 const start =
   params.has('lat') && params.has('lon')
     ? { lat: Number(params.get('lat')), lon: Number(params.get('lon')), heading: Number(params.get('heading')) || 0 }
@@ -249,6 +252,7 @@ function endTrip(reason) {
         harsh_acceleration_count: trip.harshAccel,
         harsh_cornering_count: trip.harshCorner,
         collision_count: trip.collisions,
+        red_light_violation_count: trip.redLights || 0,
         speeding_count: trip.speeding,
         speeding_duration_s: r(trip.speedingS, 1),
         idle_duration_s: r(trip.idleS, 1),
@@ -354,7 +358,7 @@ function onCollision(v, hit) {
     },
     trip?.id ?? null,
   );
-  toast(`💥 Hit a ${hit.object === 'vehicle' ? hit.car.v.type : hit.object} at ${Math.round(mph)} mph${airbag ? ' — airbag deployed' : ''}`);
+  toast(`💥 Hit a ${hit.object === 'vehicle' ? hit.car.v.type : hit.object.replace('_', ' ')} at ${Math.round(mph)} mph${airbag ? ' — airbag deployed' : ''}`);
   shake = Math.min(1, mph / 35);
 }
 
@@ -681,9 +685,37 @@ $('camera-btn').addEventListener('click', () => {
 
 const world = new World(scene);
 const treeField = new TreeField(scene);
+const parkedField = new ParkedField(scene);
 const peds = new Pedestrians(scene, world, { count: params.has('peds') ? Number(params.get('peds')) : 40 });
 assets.then((a) => peds.load(a.people || [])).catch((err) => console.warn('pedestrians unavailable', err));
 const smoke = new Smoke(scene);
+const skids = new SkidMarks(scene);
+let skidIntensity = 0;
+
+// Lay rubber when the tyres slide: hard cornering (> ~0.5 g), hard braking, or a boosted launch.
+function updateSkids() {
+  const v = Math.abs(state.speed);
+  const latG = Math.abs(state.speed * (state.yawRate || 0)) / 9.81;
+  const corner = v > 5 ? Math.max(0, (latG - 0.5) / 0.25) : 0;
+  const braking = v > 6 && state.accel < -7.5 ? Math.min(1, (-state.accel - 7.5) / 2) : 0; // ABS: only the hardest stops mark
+  const launch = state.throttle > 0.8 && held('ShiftLeft', 'ShiftRight') && v > 1 && v < 10 ? 0.7 : 0;
+  skidIntensity = Math.min(1, Math.max(corner, braking, launch));
+  const h = (state.heading * Math.PI) / 180;
+  const fx = Math.sin(h);
+  const fz = -Math.cos(h);
+  const wheels = [
+    ['fl', -0.82, 1.45], ['fr', 0.82, 1.45], ['rl', -0.82, -1.35], ['rr', 0.82, -1.35],
+  ];
+  for (const [id, lat, lon] of wheels) {
+    const front = lon > 0;
+    const on = skidIntensity > 0.05 && (!front || braking > 0 || corner > 0.5);
+    if (!on) {
+      skids.lift(id);
+      continue;
+    }
+    skids.add(id, localX + fx * lon - fz * lat, localZ + fz * lon + fx * lat);
+  }
+}
 const traffic = new Traffic(scene, world, { count: params.has('traffic') ? Number(params.get('traffic')) : 16, smoke });
 window.cvDrive = { state, telem, gps, world, scene, camera, peds, traffic, signals }; // handy for debugging from the console
 
@@ -713,7 +745,7 @@ function updatePhysics(dt, worldReady) {
   // held key is a full turn; letting go re-centres quickly.
   const spd = Math.abs(state.speed);
   const steerRate = steerTarget ? 1.1 + 2.2 / (1 + spd / 10) : 4;
-  state.steer = approach(state.steer, steerTarget, dt * steerRate);
+  state.steer = THREE.MathUtils.clamp(approach(state.steer, steerTarget, dt * steerRate), -1, 1);
 
   const v = state.speed;
   const dir = Math.sign(v);
@@ -835,6 +867,26 @@ function updatePhysics(dt, worldReady) {
   if (signals.pto && state.ignition) state.rpm = 1250 + Math.sin(performance.now() / 300) * 15; // PTO holds a fixed engine speed
 }
 
+// Red-light running: entering a signalised junction while your direction has red.
+const insideJunctions = new Set();
+function checkSignals(now) {
+  const h = (state.heading * Math.PI) / 180;
+  const fx = Math.sin(h);
+  const fz = -Math.cos(h);
+  for (const j of world.signalsNear(localX, localZ, 30)) {
+    const inside = Math.hypot(localX - j.x, localZ - j.z) < j.r;
+    if (inside && !insideJunctions.has(j)) {
+      insideJunctions.add(j);
+      const st = signalState(j, signalAxis(j, fx, fz), now / 1000);
+      if (st === 'red' && state.ignition && Math.abs(state.speed) > 2) {
+        telem.emit('red_light_violation', { ...snapshot(), signal_state: st }, trip?.id ?? null);
+        if (trip) trip.redLights = (trip.redLights || 0) + 1;
+        toast('🚦 Ran a red light');
+      }
+    } else if (!inside && insideJunctions.has(j)) insideJunctions.delete(j);
+  }
+}
+
 let lastFuelHint = 0;
 function outOfFuelHint() {
   if (performance.now() - lastFuelHint < 4000) return;
@@ -866,7 +918,7 @@ function snapToRoad() {
     hdg = ((Math.atan2(s.bx - s.ax, -(s.bz - s.az)) * 180) / Math.PI + 360) % 360;
   }
   const h = (hdg * Math.PI) / 180;
-  const lane = s.oneway ? 0 : s.hw / 2;
+  const lane = laneCenterOffset(s.hw, s.oneway, s.parking);
   const x = best.px + Math.cos(h) * lane;
   const z = best.pz + Math.sin(h) * lane;
   [state.lat, state.lon] = world.toLatLon(x, z);
@@ -956,8 +1008,12 @@ function updateCamera(dt, now) {
   const speed = Math.abs(state.speed);
   const carPos = car.group.position;
   shake = Math.max(0, shake - dt * 2);
-  const vib = (0.0012 + shake * 0.03) * Math.min(1, speed / 25 + shake);
-  const jitter = () => (Math.random() - 0.5) * vib;
+  // Smooth (not per-frame random) motion: crash shake decays quickly; a faint road texture is felt only
+  // from inside the car.
+  const tt = now / 1000;
+  const wobble = (a, b) => Math.sin(tt * a) * 0.6 + Math.sin(tt * b + 1.7) * 0.4;
+  const crash = shake * 0.06;
+  const road = cameraMode === 'chase' ? 0 : 0.0018 * Math.min(1, speed / 25);
 
   // Keyboard orbit (Q/E) and look-back (hold B).
   const orbitKeys = (held('KeyE') ? 1 : 0) - (held('KeyQ') ? 1 : 0);
@@ -1007,7 +1063,8 @@ function updateCamera(dt, now) {
     camPos.y = Math.max(0.4, camPos.y);
     camLook.lerp(look, 1 - Math.exp(-dt * 9));
     camera.position.copy(camPos);
-    camera.position.y += jitter();
+    camera.position.y += crash * wobble(31, 47);
+    camera.position.x += crash * wobble(37, 23);
     camera.lookAt(camLook);
     camera.fov = 62 + Math.min(16, speed * 0.32);
   } else {
@@ -1015,8 +1072,8 @@ function updateCamera(dt, now) {
     const lateral = THREE.MathUtils.clamp(-state.yawRate * state.speed * 0.006, -0.06, 0.06);
     const pitch = THREE.MathUtils.clamp(state.accel * 0.006, -0.05, 0.04);
     const eye = cameraMode === 'cockpit' ? car.driverEye.clone() : new THREE.Vector3(0, 1.3, -1.25);
-    eye.x += lateral + jitter();
-    eye.y += jitter();
+    eye.x += lateral + (road + crash) * wobble(29, 41);
+    eye.y += (road + crash) * wobble(43, 61);
     car.group.updateMatrixWorld();
     camera.position.copy(car.group.localToWorld(eye));
     camera.quaternion.copy(car.group.quaternion);
@@ -1074,6 +1131,7 @@ function teleport(lat, lon, heading, label) {
   Object.assign(state, { lat, lon, heading, speed: 0, accel: 0 });
   peds.clear();
   traffic.clear();
+  skids.clear();
   rebuildWorldAt(lat, lon);
   if (wasDriving) startTrip();
   savePosition();
@@ -1150,7 +1208,22 @@ function initAudio() {
     filter.connect(gain).connect(ctx.destination);
     osc.start();
     osc2.start();
-    audio = { ctx, osc, osc2, gain };
+    // Tyre squeal: band-passed noise, faded in while the tyres slide.
+    const noise = ctx.createBufferSource();
+    const buf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    noise.buffer = buf;
+    noise.loop = true;
+    const band = ctx.createBiquadFilter();
+    band.type = 'bandpass';
+    band.frequency.value = 1500;
+    band.Q.value = 6;
+    const squeal = ctx.createGain();
+    squeal.gain.value = 0;
+    noise.connect(band).connect(squeal).connect(ctx.destination);
+    noise.start();
+    audio = { ctx, osc, osc2, gain, squeal, band };
   } catch {
     /* no audio */
   }
@@ -1167,6 +1240,8 @@ function updateAudio() {
   audio.osc.frequency.setTargetAtTime(f, t, 0.05);
   audio.osc2.frequency.setTargetAtTime(f / 2, t, 0.05);
   audio.gain.gain.setTargetAtTime(state.ignition && !muted ? 0.035 + 0.04 * state.throttle : 0, t, 0.1);
+  audio.squeal.gain.setTargetAtTime(muted ? 0 : skidIntensity * 0.06, t, 0.05);
+  audio.band.frequency.setTargetAtTime(1300 + skidIntensity * 600, t, 0.1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,7 +1261,7 @@ $('vin').textContent = vehicleId;
 
 const LOG_CLASS = {
   trip_start: 'trip', trip_end: 'trip', ignition_on: 'ign', ignition_off: 'ign', pto_engaged: 'ign', pto_disengaged: 'ign',
-  harsh_braking: 'harsh', harsh_acceleration: 'harsh', harsh_cornering: 'harsh', collision: 'harsh', speeding_start: 'harsh',
+  harsh_braking: 'harsh', harsh_acceleration: 'harsh', harsh_cornering: 'harsh', collision: 'harsh', speeding_start: 'harsh', red_light_violation: 'harsh',
   long_idle_start: 'warn', tire_pressure_low: 'warn', low_fuel: 'warn', engine_overheat: 'warn',
 };
 telem.onEvent((ev) => {
@@ -1275,12 +1350,28 @@ let lastHeartbeat = 0;
 let lastRoadCheck = 0;
 let lastWorldUpdate = 0;
 let lastTreeUpdate = 0;
+let lastSignalUpdate = 0;
 let lastHud = 0;
 let lastSave = 0;
 
+let lastGood = null;
 function frame(now) {
-  const dt = Math.min(0.05, (now - lastFrame) / 1000) || 0.016;
+  // Only ever simulate forward in time: a non-increasing timestamp (clock hiccup, manual stepping) just
+  // re-renders. A negative dt would run the input smoothing backwards and blow the state up.
+  const raw = (now - lastFrame) / 1000;
+  if (!(raw > 0)) {
+    renderer.render(scene, camera);
+    return;
+  }
+  const dt = Math.min(0.05, raw);
   lastFrame = now;
+  // Never let a corrupted vehicle state reach the physics or telemetry: fall back to the last good one.
+  if (![state.lat, state.lon, state.speed, state.heading, state.steer, state.accel].every(Number.isFinite)) {
+    if (lastGood) Object.assign(state, lastGood);
+    else Object.assign(state, { speed: 0, accel: 0, steer: 0, steerAngle: 0, yawRate: 0 });
+  } else {
+    lastGood = { lat: state.lat, lon: state.lon, heading: state.heading, speed: state.speed, accel: state.accel, steer: state.steer, steerAngle: state.steerAngle, yawRate: state.yawRate };
+  }
 
   const ready = world.isReady(state.lat, state.lon);
   if (ready && snapPending) {
@@ -1297,9 +1388,11 @@ function frame(now) {
   checkHarsh(now);
   checkCornering(now);
   checkEvents(dt, now);
+  if (ready) checkSignals(now);
 
   car.group.position.set(localX, 0, localZ);
-  car.update(state);
+  car.update(state, dt);
+  updateSkids();
   car.updateCluster(Math.abs(state.speed) * MPS_TO_MPH, state.rpm, gear(), now);
   peds.update(dt, localX, localZ, state.speed, state.heading, now);
   traffic.update(dt, { x: localX, z: localZ, length: car.halfLength * 2, width: 2.0 }, peds.peds, now);
@@ -1316,9 +1409,14 @@ function frame(now) {
     lastRoadCheck = now;
     detectRoad();
   }
+  if (now - lastSignalUpdate > 200) {
+    lastSignalUpdate = now;
+    world.updateSignals(now / 1000);
+  }
   if (now - lastTreeUpdate > 500) {
     lastTreeUpdate = now;
     treeField.update(world.trees(), localX, localZ);
+    parkedField.update(world.parked(), localX, localZ);
   }
   if (now - lastWorldUpdate > 1000) {
     lastWorldUpdate = now;

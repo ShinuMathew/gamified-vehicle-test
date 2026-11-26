@@ -1,7 +1,7 @@
 // Traffic: NPC vehicles that drive the real road network around the player, keep their lane,
 // follow at a safe gap, turn at junctions and react to crashes.
 import * as THREE from 'three';
-import { pointAt, speedLimitMph } from './world.js';
+import { pointAt, speedLimitMph, laneCenterOffset, drivableHalfWidth, signalState, signalAxis } from './world.js';
 import { buildVehicle, pickVehicleType } from './vehicles.js';
 import { DamageModel } from './damage.js';
 
@@ -12,6 +12,75 @@ const MPH = 0.44704;
 const _pos = new THREE.Vector3();
 
 let nextId = 1;
+
+// Point at arc length s, offset sideways by `off` using a normal blended over ±3 m around vertices.
+function offsetPoint(line, s, off) {
+  const [px, pz, i] = pointAt(line, s);
+  const { cum, nrm } = line;
+  let [nx, nz] = nrm[i];
+  const BLEND = 3;
+  const intoSeg = s - cum[i];
+  const toEnd = cum[i + 1] - s;
+  if (i > 0 && intoSeg < BLEND) {
+    const w = 0.5 * (1 - intoSeg / BLEND);
+    nx = nx * (1 - w) + nrm[i - 1][0] * w;
+    nz = nz * (1 - w) + nrm[i - 1][1] * w;
+  } else if (i < nrm.length - 1 && toEnd < BLEND) {
+    const w = 0.5 * (1 - toEnd / BLEND);
+    nx = nx * (1 - w) + nrm[i + 1][0] * w;
+    nz = nz * (1 - w) + nrm[i + 1][1] * w;
+  }
+  const l = Math.hypot(nx, nz) || 1;
+  return [px + (nx / l) * off, pz + (nz / l) * off];
+}
+
+// Cubic Bezier from pose `from` {x, z, h} to pose `to` {x, z, heading}: leaves along the old heading,
+// arrives along the new road's heading. Arc length is sampled so the car can move at true speed.
+function makeTurn(from, to) {
+  const chord = Math.hypot(to.x - from.x, to.z - from.z);
+  let dAng = to.heading - from.h;
+  dAng = Math.abs(Math.atan2(Math.sin(dAng), Math.cos(dAng)));
+  // U-turns sweep a wide loop; ordinary turns stay close to the junction.
+  const reach = dAng > 2.1 ? Math.max(5.5, chord * 0.6) : Math.max(2, chord * 0.45);
+  const T = {
+    p0: [from.x, from.z],
+    p1: [from.x + Math.sin(from.h) * reach, from.z - Math.cos(from.h) * reach],
+    p2: [to.x - Math.sin(to.heading) * reach, to.z + Math.cos(to.heading) * reach],
+    p3: [to.x, to.z],
+    d: 0,
+  };
+  T.table = [0];
+  let prev = bezierAt(T, 0);
+  for (let i = 1; i <= 16; i++) {
+    const cur = bezierAt(T, i / 16);
+    T.table.push(T.table[i - 1] + Math.hypot(cur.x - prev.x, cur.z - prev.z));
+    prev = cur;
+  }
+  T.len = Math.max(0.5, T.table[16]);
+  // Corner speed from the turn radius (~0.35 g sideways), between a crawl and 7 m/s.
+  const radius = T.len / Math.max(dAng, 0.15);
+  T.vmax = dAng < 0.35 ? Infinity : Math.min(7, Math.max(2.2, Math.sqrt(0.35 * 9.81 * radius))); // straight joins: no limit
+  return T;
+}
+
+function bezierAt(T, t) {
+  const u = 1 - t;
+  const a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+  const x = a * T.p0[0] + b * T.p1[0] + c * T.p2[0] + d * T.p3[0];
+  const z = a * T.p0[1] + b * T.p1[1] + c * T.p2[1] + d * T.p3[1];
+  const tx = 3 * u * u * (T.p1[0] - T.p0[0]) + 6 * u * t * (T.p2[0] - T.p1[0]) + 3 * t * t * (T.p3[0] - T.p2[0]);
+  const tz = 3 * u * u * (T.p1[1] - T.p0[1]) + 6 * u * t * (T.p2[1] - T.p1[1]) + 3 * t * t * (T.p3[1] - T.p2[1]);
+  return { x, z, heading: Math.hypot(tx, tz) > 1e-6 ? Math.atan2(tx, -tz) : null };
+}
+
+// Arc length → curve parameter, from the sampled table.
+function arcToT(T, d) {
+  const tb = T.table;
+  for (let i = 1; i < tb.length; i++) {
+    if (tb[i] >= d) return (i - 1 + (d - tb[i - 1]) / (tb[i] - tb[i - 1] || 1)) / (tb.length - 1);
+  }
+  return 1;
+}
 
 export class Traffic {
   constructor(scene, world, { count = 16, smoke } = {}) {
@@ -24,24 +93,25 @@ export class Traffic {
   }
 
   laneOffset(car) {
-    const { hw, oneway } = car.lane;
-    if (!oneway) return hw * 0.5;
-    const lanes = Math.max(1, Math.round((2 * hw) / 3.6));
-    return -hw + ((car.laneIndex % lanes) + 0.5) * ((2 * hw) / lanes);
+    const { hw, oneway, parking } = car.lane;
+    if (!oneway) return laneCenterOffset(hw, false, parking);
+    const eff = drivableHalfWidth(hw, parking);
+    const lanes = Math.max(1, Math.round((2 * eff) / 3.6));
+    return -eff + ((car.laneIndex % lanes) + 0.5) * ((2 * eff) / lanes);
   }
 
-  // World position and heading for a car's current (lane, s, dir).
+  // World position and heading for a car's current (lane, s, dir). The lane offset uses a normal blended
+  // across bends in the road, and heading comes from the path just behind and ahead, so cars don't
+  // jump sideways or flick their nose at kinks in the OSM geometry.
   pose(car) {
     const { line } = car.lane;
-    const s = Math.max(0, Math.min(line.length, car.s));
-    const [px, pz, i] = pointAt(line, s);
-    const [nx, nz] = line.nrm[i];
     const off = this.laneOffset(car) * car.dir;
-    const a = line.pts[i];
-    const b = line.pts[i + 1];
-    const dx = (b[0] - a[0]) * car.dir;
-    const dz = (b[1] - a[1]) * car.dir;
-    return { x: px + nx * off, z: pz + nz * off, heading: Math.atan2(dx, -dz) };
+    const s = Math.max(0, Math.min(line.length, car.s));
+    const at = (q) => offsetPoint(line, Math.max(0, Math.min(line.length, q)), off);
+    const [x, z] = at(s);
+    const [bx, bz] = at(s - car.dir * 2);
+    const [fx, fz] = at(s + car.dir * 2);
+    return { x, z, heading: Math.atan2(fx - bx, -(fz - bz)) };
   }
 
   spawn(cx, cz) {
@@ -117,8 +187,9 @@ export class Traffic {
     if (car.damage.damage > 60) car.disabled = true; // too badly damaged to drive on
   }
 
-  // Pick the road to continue on at the end of the current one.
-  route(car) {
+  // Choose (but don't yet take) the road to continue on at the end of the current one, so the car can
+  // brake for it in advance. Returns { lane, dir, angle } | { uturn: true, angle: PI } | null.
+  planNext(car) {
     const { line } = car.lane;
     const end = car.dir > 0 ? line.pts[line.pts.length - 1] : line.pts[0];
     const prev = car.dir > 0 ? line.pts[line.pts.length - 2] : line.pts[1];
@@ -137,18 +208,25 @@ export class Traffic {
       const oz = b[1] - a[1];
       const cos = (inX * ox + inZ * oz) / (inLen * (Math.hypot(ox, oz) || 1));
       if (cos < -0.7) continue; // no U-turns onto the opposite carriageway
-      options.push({ lane: c.lane, dir, w: Math.exp(cos * 1.5) });
+      options.push({ lane: c.lane, dir, w: Math.exp(cos * 1.5), angle: Math.acos(Math.max(-1, Math.min(1, cos))) });
     }
-    if (!options.length) {
-      if (car.lane.oneway) return false;
-      car.dir = -car.dir; // dead end: turn around
+    if (!options.length) return car.lane.oneway ? null : { uturn: true, angle: Math.PI }; // dead end
+    let t = Math.random() * options.reduce((a, o) => a + o.w, 0);
+    return options.find((o) => (t -= o.w) <= 0) || options[0];
+  }
+
+  // Take the planned road at the end of the current one.
+  route(car) {
+    const next = car.next || this.planNext(car);
+    car.next = null;
+    if (!next) return false;
+    if (next.uturn) {
+      car.dir = -car.dir;
       return true;
     }
-    let t = Math.random() * options.reduce((a, o) => a + o.w, 0);
-    const pick = options.find((o) => (t -= o.w) <= 0) || options[0];
-    car.lane = pick.lane;
-    car.dir = pick.dir;
-    car.s = pick.dir > 0 ? 0 : pick.lane.line.length;
+    car.lane = next.lane;
+    car.dir = next.dir;
+    car.s = next.dir > 0 ? 0 : next.lane.line.length;
     return true;
   }
 
@@ -169,7 +247,34 @@ export class Traffic {
 
       let desired = speedLimitMph(car.lane.cls) * MPH * car.temper;
       const remaining = car.dir > 0 ? car.lane.line.length - car.s : car.s;
-      if (remaining < 25) desired = Math.min(desired, 6 + remaining * 0.4); // ease off before junctions
+      // Look ahead: plan the next road ~25 m out and brake only for real turns (not straight joins).
+      if (!car.turn && remaining < 25) {
+        if (car.next === undefined || car.next === null) car.next = this.planNext(car) ?? false;
+        const angle = car.next ? car.next.angle : Math.PI;
+        if (angle > 0.35) {
+          const vTurn = angle > 2.1 ? 2.5 : Math.max(3, 7 - angle * 2.5); // sharper turn → slower
+          desired = Math.min(desired, vTurn + remaining * 0.45);
+        }
+      }
+
+      // Traffic signals: stop at the line on red, and on amber if there's room to stop comfortably.
+      if (!car.turn) {
+        let sig = null;
+        for (const sg of car.lane.signals || []) {
+          const d = (sg.s - car.s) * car.dir;
+          if (d > -0.5 && d < 70 && (!sig || d < sig.d)) sig = { j: sg.j, d };
+        }
+        if (sig) {
+          const st = signalState(sig.j, signalAxis(sig.j, fx, fz), now / 1000);
+          // stop with the front bumper short of the crosswalk (which runs ~1–4 m beyond the junction radius)
+          const toLine = sig.d - (sig.j.r + 2.4 + car.v.length / 2);
+          const canStop = toLine > (car.speed * car.speed) / (2 * 3.5);
+          if (toLine > -1 && (st === 'red' || (st === 'amber' && canStop))) {
+            desired = Math.min(desired, Math.max(0, (toLine - 0.5) * 0.7));
+          }
+          car.waiting = st === 'red' && toLine < 12;
+        }
+      }
 
       // Keep a gap to whatever is ahead in our path.
       let gap = Infinity;
@@ -190,28 +295,48 @@ export class Traffic {
         desired = 0;
         if (car.crashed <= 0 && car.disabled) car.crashed = 1e9; // stays put
       }
+      if (car.turn) desired = Math.min(desired, car.turn.vmax); // corner speed from the curve's radius
       car.speed += Math.max(-7 * dt, Math.min(2.4 * dt, desired - car.speed));
       if (car.speed < 0) car.speed = 0;
-      car.s += car.dir * car.speed * dt;
 
-      if ((car.dir > 0 && car.s >= car.lane.line.length) || (car.dir < 0 && car.s <= 0)) {
-        if (!this.route(car)) {
-          this.remove(car);
-          continue;
-        }
+      let p;
+      if (car.turn) {
+        // Following a curve through the junction onto the next road (cubic Bezier, tangent to both
+        // roads). Advance by arc length so speed along the curve matches the car's speed.
+        const T = car.turn;
+        T.d = Math.min(T.len, T.d + car.speed * dt);
+        const b = bezierAt(T, arcToT(T, T.d));
+        p = { x: b.x, z: b.z, heading: b.heading ?? car.heading };
+        if (T.d >= T.len) car.turn = null;
+      } else {
+        car.s += car.dir * car.speed * dt;
+        if ((car.dir > 0 && car.s >= car.lane.line.length) || (car.dir < 0 && car.s <= 0)) {
+          const from = { x: car.x, z: car.z, h: car.heading };
+          if (!this.route(car)) {
+            this.remove(car);
+            continue;
+          }
+          // Enter the new road a few metres in, curving there from where we are now.
+          const L = car.lane.line.length;
+          const ahead = Math.min(9, L * 0.45);
+          car.s = car.dir > 0 ? ahead : L - ahead;
+          const to = this.pose(car);
+          car.turn = makeTurn(from, to);
+          p = { x: from.x, z: from.z, heading: from.h };
+        } else p = this.pose(car);
       }
-
-      const p = this.pose(car);
       car.x = p.x;
       car.z = p.z;
       let dh = p.heading - car.heading;
       dh = Math.atan2(Math.sin(dh), Math.cos(dh));
-      car.heading += dh * Math.min(1, dt * 8);
+      dh *= Math.min(1, dt * (car.turn ? 20 : 8));
+      // A car can't rotate faster than its tightest turning circle allows (~4.5 m radius).
+      const maxYaw = Math.max(0.5, car.speed / 4.5) * dt;
+      car.heading += Math.max(-maxYaw, Math.min(maxYaw, dh));
 
       const g = car.v.group;
-      const k = 1 - Math.exp(-dt * 14);
-      g.position.x += (p.x - g.position.x) * k;
-      g.position.z += (p.z - g.position.z) * k;
+      g.position.x = p.x;
+      g.position.z = p.z;
       g.rotation.y = -car.heading;
       for (const w of car.v.wheels) w.rotation.x -= (car.speed * dt) / car.v.wheelR;
       const braking = desired < car.speed - 0.3 || car.speed < 0.2;

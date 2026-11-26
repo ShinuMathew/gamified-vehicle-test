@@ -12,6 +12,17 @@ test a vehicle-data platform with data you generate by actually driving.
   and cities in the south (LA, Miami, Phoenix and others) also get palms. Trees have level of detail:
   full detail with shadows within about 200 m, and lighter versions out to the haze. It also has sun shadows, sky reflections and distance haze. Tiles stream in
   around the car as you drive, so the map never ends.
+  - Raised curbs line the sidewalks. Residential streets are a realistic width (about 10 m), with
+    parked cars along both curbs. The parked cars are solid; only those within about 250 m are
+    drawn.
+  - Traffic lights stand at junctions where two or more tertiary-or-larger roads meet. Each has a
+    two-phase cycle with amber and all-red, and the heads stand on the far side, US style.
+- **Driving feel:**
+  - Grip-limited, progressive steering.
+  - Engine braking when you lift off.
+  - The body rolls in turns, dives under braking and squats under acceleration.
+  - Skid marks and tire squeal on hard cornering, extreme braking or a boosted launch.
+  - A steady camera, without per-frame shake.
 - **Car:** the detailed [Car Concept](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CarConcept)
   glTF model. It has a modelled interior, so the cockpit camera sits in a real seat behind a steering
   wheel that turns with your input. The wheels spin and steer, and the brake lights work. The model
@@ -21,8 +32,11 @@ test a vehicle-data platform with data you generate by actually driving.
   building walls and slows down off-road.
 - **Traffic:** 16 NPC vehicles by default (`?traffic=N`): sedans, SUVs, pickups, vans, box trucks,
   buses and taxis in real-world paint colors. They drive the actual road network in the right-hand
-  lane at the road's speed limit, turn at junctions, slow for corners, and keep their distance from
-  cars, your car and pedestrians ahead of them.
+  lane at the road's speed limit.
+  - At junctions they follow smooth curves, choose their next road early and brake only for real
+    turns. Corner speed follows the turn radius.
+  - They stop at red lights, and at amber when they can stop comfortably, and keep their distance
+    from cars, your car and pedestrians ahead of them.
 - **Pedestrians:** animated people walk the sidewalks near you (40 by default, `?peds=N` to
   change). There are about 13 costume profiles (denim, office wear, hi-vis worker, police, medic and
   others), made by recoloring the clothing on the base characters. You can add your own Mixamo
@@ -218,6 +232,7 @@ Every event uses the same envelope, and every event's `data` includes a full veh
 | `tire_pressure_low` | A tire drops below 28 psi | `wheel` (fl / fr / rl / rr), `pressure_psi`, `threshold_psi` |
 | `low_fuel` | Fuel below 15% | `fuel_level_pct` |
 | `engine_overheat` | Coolant above 110 °C | `coolant_temp_c` |
+| `red_light_violation` | Entering a signalized junction while your direction is red (above about 4.5 mph) | `signal_state` |
 | `refuel` / `vehicle_repaired` | `F` / `R` keys | `fuel_added_l`, `fuel_before_pct` / `damage_repaired_pct` |
 | `vehicle_reset` | **Reset vehicle** button, after the `trip_end` (`reason: vehicle_reset`) and `ignition_off` | – |
 | `trip_end` | Ignition off, teleport (`relocated`) or tab closed (`app_closed`) | `reason`, `trip` summary (below) |
@@ -227,7 +242,7 @@ Every event uses the same envelope, and every event's `data` includes a full veh
 `trip_end.data.trip` contains `start_time`, `end_time`, `start_location`, `end_location`,
 `duration_s`, `distance_km`, `distance_mi`, `start_odometer_km`, `end_odometer_km`,
 `avg_speed_mph`, `max_speed_mph`, `harsh_braking_count`, `harsh_acceleration_count`,
-`harsh_cornering_count`, `collision_count`, `speeding_count`, `speeding_duration_s`, `idle_duration_s`,
+`harsh_cornering_count`, `collision_count`, `red_light_violation_count`, `speeding_count`, `speeding_duration_s`, `idle_duration_s`,
 `pto_duration_s` and `fuel_used_l`.
 
 **GPS realism:** reported positions carry a correlated error that scales with HDOP. Satellite count
@@ -263,6 +278,7 @@ public/peds.js       Pedestrians: costumes, drop-in characters, sidewalk walking
 public/traffic.js    Traffic AI: lane following, junction routing, gap keeping, crash reactions
 public/vehicles.js   Traffic vehicle bodies (sedan, SUV, pickup, van, box truck, bus, taxi)
 public/damage.js     Crash deformation, cracked glass, engine smoke
+public/skids.js      Tyre skid marks
 public/signals.js    TPMS, fuel, battery, coolant, engine load and PTO simulation
 public/models/people/  Optional drop-in Mixamo characters
 public/models/       Optional drop-in car model (car.glb)

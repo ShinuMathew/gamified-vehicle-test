@@ -1,13 +1,14 @@
 // Lightweight traffic vehicles built from real-world side profiles (a few thousand triangles each,
 // so dozens can be on screen). Forward is -Z, up is +Y, units are metres.
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 // Paint colours weighted roughly like the US car parc.
 const PAINT = [
   [0xf2f2f0, 24], [0x111214, 20], [0x8e9196, 16], [0x5b5f66, 12], [0x1d3557, 8],
   [0x8b1e24, 8], [0xb9ad97, 4], [0x2f4a3a, 3], [0x3a6ea5, 3], [0xc2c5c9, 2],
 ];
-function pickPaint(r) {
+export function pickPaint(r) {
   let t = r * PAINT.reduce((a, [, w]) => a + w, 0);
   for (const [c, w] of PAINT) if ((t -= w) <= 0) return c;
   return PAINT[0][0];
@@ -195,4 +196,109 @@ export function buildVehicle(type, seed = Math.random()) {
   group.add(blob);
 
   return { group, type, length: T.L, width: T.W, wheelR: T.wheelR, wheels, tail, amber, body, paint };
+}
+
+// Parked cars: mostly everyday cars, a few vans and pickups, the odd taxi.
+export function PARKED_MIX(r) {
+  if (r < 0.45) return 'sedan';
+  if (r < 0.75) return 'suv';
+  if (r < 0.86) return 'pickup';
+  if (r < 0.95) return 'van';
+  return 'taxi';
+}
+
+// Each parked vehicle type baked once into a few merged geometries (one per material), so whole streets
+// of parked cars render as a handful of InstancedMeshes. Paint is white here and tinted per instance.
+let parkedTpl = null;
+export function getParkedTemplates() {
+  if (parkedTpl) return parkedTpl;
+  const m = materials();
+  const paintMat = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.55, roughness: 0.32 });
+  const tailOff = new THREE.MeshStandardMaterial({ color: 0x5a0a0a, roughness: 0.4 });
+  const amberOff = new THREE.MeshStandardMaterial({ color: 0x6b4a10, roughness: 0.4 });
+  const headOff = new THREE.MeshStandardMaterial({ color: 0xd8dde2, metalness: 0.5, roughness: 0.2 });
+  parkedTpl = {};
+  for (const type of ['sedan', 'suv', 'pickup', 'van', 'taxi']) {
+    const v = buildVehicle(type, 0.5);
+    v.group.updateMatrixWorld(true);
+    const parts = new Map();
+    v.group.traverse((o) => {
+      if (!o.isMesh) return;
+      let key;
+      let mat;
+      if (o.material === v.paint) [key, mat] = ['paint', paintMat];
+      else if (o.material.transparent) [key, mat] = ['blob', o.material];
+      else if (o.material === v.tail) [key, mat] = ['tail', tailOff];
+      else if (o.material === v.amber) [key, mat] = ['amber', amberOff];
+      else if (o.userData.glass) [key, mat] = ['glass', m.glass];
+      else if (o.material === m.head) [key, mat] = ['head', headOff];
+      else [key, mat] = [o.material.uuid, o.material];
+      let g = o.geometry.clone().applyMatrix4(o.matrixWorld);
+      if (g.index) g = g.toNonIndexed();
+      for (const name of Object.keys(g.attributes)) if (!['position', 'normal', 'uv'].includes(name)) g.deleteAttribute(name);
+      if (!g.attributes.uv) g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
+      if (!parts.has(key)) parts.set(key, { mat, geos: [] });
+      parts.get(key).geos.push(g);
+    });
+    parkedTpl[type] = [...parts.entries()].map(([key, { mat, geos }]) => ({ key, mat, geometry: mergeGeometries(geos) }));
+  }
+  return parkedTpl;
+}
+
+// Draws the parked cars near the player: one InstancedMesh per (type, material), refilled every update
+// with the closest cars. Every parked car stays solid for collisions regardless (world grid).
+export class ParkedField {
+  constructor(scene, { radius = 250, cap = 1200 } = {}) {
+    this.radius = radius;
+    this.cap = cap;
+    this.meshes = {};
+    const tpl = getParkedTemplates();
+    for (const [type, parts] of Object.entries(tpl)) {
+      this.meshes[type] = parts.map((part) => {
+        const im = new THREE.InstancedMesh(part.geometry, part.mat, cap);
+        im.count = 0;
+        im.frustumCulled = false;
+        im.castShadow = part.key !== 'blob';
+        im.receiveShadow = part.key !== 'blob';
+        if (part.key === 'blob') im.renderOrder = 6;
+        if (part.key === 'paint') im.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
+        scene.add(im);
+        return { key: part.key, im };
+      });
+    }
+    this._m = new THREE.Matrix4();
+    this._q = new THREE.Quaternion();
+    this._p = new THREE.Vector3();
+    this._s = new THREE.Vector3(1, 1, 1);
+    this._c = new THREE.Color();
+    this._up = new THREE.Vector3(0, 1, 0);
+  }
+
+  update(parkedIter, cx, cz) {
+    const counts = {};
+    for (const type of Object.keys(this.meshes)) counts[type] = 0;
+    const r2 = this.radius * this.radius;
+    for (const p of parkedIter) {
+      const dx = p.x - cx;
+      const dz = p.z - cz;
+      if (dx * dx + dz * dz > r2) continue;
+      const i = counts[p.type];
+      if (i >= this.cap) continue;
+      // model faces -Z: heading of (fx, fz) is atan2(fx, -fz); rotation.y = -heading
+      this._q.setFromAxisAngle(this._up, -Math.atan2(p.fx, -p.fz));
+      this._m.compose(this._p.set(p.x, 0, p.z), this._q, this._s);
+      for (const { key, im } of this.meshes[p.type]) {
+        im.setMatrixAt(i, this._m);
+        if (key === 'paint') im.setColorAt(i, this._c.setHex(p.color));
+      }
+      counts[p.type] = i + 1;
+    }
+    for (const [type, list] of Object.entries(this.meshes)) {
+      for (const { im } of list) {
+        im.count = counts[type];
+        im.instanceMatrix.needsUpdate = true;
+        if (im.instanceColor) im.instanceColor.needsUpdate = true;
+      }
+    }
+  }
 }
