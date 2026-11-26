@@ -119,6 +119,15 @@ kbd {
 .bad { color: var(--bad); font-weight: 700; }
 .warnc { color: var(--warn); font-weight: 700; }
 #event-log li.warn b { color: var(--warn); }
+#alerts {
+  position: absolute; left: 50%; top: 64px; transform: translateX(-50%); z-index: 6; text-align: center;
+  display: flex; flex-direction: column; gap: 4px; pointer-events: none;
+}
+#alerts div {
+  background: rgba(120, 20, 30, 0.85); color: #fff; font-weight: 700; font-size: 13px;
+  padding: 5px 12px; border-radius: 8px; border: 1px solid rgba(255, 84, 104, 0.6);
+}
+#alerts.hidden { display: none; }
 #limit-sign {
   position: absolute; right: 236px; bottom: 52px; z-index: 5; width: 64px; padding: 6px 4px 4px;
   background: #fff; color: #111; border: 3px solid #111; border-radius: 8px; text-align: center;

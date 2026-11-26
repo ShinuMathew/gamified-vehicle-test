@@ -333,7 +333,7 @@ function onCollision(v, hit) {
     playerDamage.hit(new THREE.Vector3(hit.side * 0.6, 1.0, -car.halfLength + 1.3), new THREE.Vector3(0, -1, 0.35).normalize(), Math.min(0.6, mph / 70));
     if (mph > 25) playerDamage.crackGlass(Math.min(1, mph / 45));
   }
-  if (!isPed && severity > 0.35 && side !== 'center') signals.puncture(`${hit.front ? 'f' : 'r'}${side === 'left' ? 'l' : 'r'}`);
+  if (!isPed && !hit.scrape && mph > 27 && side !== 'center') signals.puncture(`${hit.front ? 'f' : 'r'}${side === 'left' ? 'l' : 'r'}`);
   const airbag = hit.front && mph > 20 && hit.object !== 'pedestrian'; // airbags fire on solid frontal impacts
   if (airbag) airbagDeployed = true;
 
@@ -706,12 +706,13 @@ function updatePhysics(dt, worldReady) {
 
   state.throttle = approach(state.throttle, up && drive ? 1 : 0, dt * (up ? 1.5 : 5));
   state.brake = approach(state.brake, down ? 1 : 0, dt * (down ? 2.5 : 6));
-  // An under-inflated tyre on one side gives a gentle pull towards it (correctable with A/D).
-  const steerTarget = (left ? 1 : 0) - (right ? 1 : 0) + (Math.abs(state.speed) > 2 ? -signals.pull * 0.05 : 0);
+  // Steering is driver input only. Tyre faults show up in the HUD and telemetry (and cap speed) but never
+  // steer the car, so it always tracks straight.
+  const steerTarget = (left ? 1 : 0) - (right ? 1 : 0);
   // Progressive steering: input builds gradually (slower at speed) so a tap is a small correction and a
   // held key is a full turn; letting go re-centres quickly.
   const spd = Math.abs(state.speed);
-  const steerRate = steerTarget ? 0.9 + 1.8 / (1 + spd / 8) : 3.5;
+  const steerRate = steerTarget ? 1.1 + 2.2 / (1 + spd / 10) : 4;
   state.steer = approach(state.steer, steerTarget, dt * steerRate);
 
   const v = state.speed;
@@ -752,7 +753,7 @@ function updatePhysics(dt, worldReady) {
   // Bicycle-model steering; less lock at speed, more with the hard brake.
   // Grip-limited steering: full input never asks the tyres for more than ~0.5 g sideways (0.75 g with
   // the hand/hard brake for tighter turns). At walking pace the wheels can reach full lock (~34°).
-  const latMax = (hard ? 0.75 : 0.5) * 9.81;
+  const latMax = (hard ? 0.8 : 0.6) * 9.81;
   const steerMax = speedAbs > 0.5 ? Math.min(0.6, Math.atan((P.wheelbase * latMax) / (speedAbs * speedAbs))) : 0.6;
   state.steerAngle = state.steer * steerMax; // road-wheel angle (rad) — what the front wheels show
   const yaw = (nv * Math.tan(state.steerAngle)) / P.wheelbase;
@@ -804,7 +805,7 @@ function updatePhysics(dt, worldReady) {
           const wasIn = world.hitObstacle(localX + fx * lon - fz * lat, localZ + fz * lon + fx * lat, 0) === 'building';
           const willBe = world.hitObstacle(nx + fx * lon - fz * lat, nz + fz * lon + fx * lat, 0) === 'building';
           if (willBe && !wasIn) {
-            onCollision(nv, { object: 'building', side: lat, front: lon > 0 });
+            onCollision(nv, { object: 'building', side: lat, front: lon > 0, scrape: true });
             nv = 0;
             dist = 0;
           }
@@ -1240,6 +1241,16 @@ function updateHud() {
   const pto = $('pto');
   pto.textContent = signals.pto ? 'ENGAGED' : 'off';
   pto.className = `pill ${signals.pto ? 'warn' : 'off'}`;
+  const warnings = [];
+  const flats = Object.entries(sig.tire_pressure_psi).filter(([, p]) => p < 15).map(([w]) => w.toUpperCase());
+  if (flats.length) warnings.push(`Flat tyre ${flats.join(', ')}: speed limited · press R`);
+  else if (Object.values(sig.tire_pressure_psi).some((p) => p < 28)) warnings.push('Low tyre pressure · press R');
+  if (dmg > 60) warnings.push(`Damage ${dmg}%: limp mode · press R`);
+  if (sig.fuel_level_pct < 15) warnings.push('Low fuel · press F');
+  if (sig.coolant_temp_c > 105) warnings.push('Engine overheating');
+  const alertsEl = $('alerts');
+  alertsEl.innerHTML = warnings.map((w) => `<div>⚠ ${w}</div>`).join('');
+  alertsEl.classList.toggle('hidden', !warnings.length);
   $('idle').textContent = idleS > 1 ? `${Math.floor(idleS)} s${idleAlert ? ' ⚠' : ''}` : '—';
   $('camera-btn').textContent = `📷 ${CAMERA_LABEL[cameraMode]} (C)`;
 
