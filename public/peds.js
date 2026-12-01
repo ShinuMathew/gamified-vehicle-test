@@ -5,13 +5,16 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
-import { pointAt } from './world.js';
+import { pointAt, signalState, signalAxis } from './world.js';
 
 const BASE = 'https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/examples/models/gltf/';
-const SPAWN_MIN = 15;
+const SPAWN_MIN = 35; // far enough that people don't pop into view right next to the car
 const SPAWN_MAX = 110;
 const DESPAWN = 160;
 const ANIMATE_WITHIN = 120;
+const CROSS_MAIN_P = 0.3; // chance of crossing the main road at a junction instead of walking on
+const PAIR_P = 0.3; // chance a new pedestrian walks with a companion
+const PAUSE_PER_S = 0.012; // chance per second of stopping on the pavement (phone, shop window, waiting)
 
 // Transfer a clip between two humanoid rigs with the same bone names but different bone axes.
 // Both rigs are first put in their own T-pose; each bone's world-space rotation change from that
@@ -152,12 +155,10 @@ const SOLDIER_REGIONS = {
   shell: (h, s, l) => h >= 18 && h <= 42 && s > 0.2 && s < 0.7 && l > 0.5,
   cloth: (h, s, l) => h >= 60 && h <= 115 && s > 0.08 && l < 0.45,
 };
+// The Soldier rig wears body armour and a helmet, so it only appears as the odd hi-vis road worker.
 const SOLDIER_OUTFITS = [
   { name: 'hi-vis worker', shell: [240, 118, 22], cloth: [58, 60, 64] },
-  { name: 'police', shell: [36, 48, 86], cloth: [24, 27, 38] },
-  { name: 'urban grey', shell: [150, 154, 160], cloth: [50, 52, 56] },
-  { name: 'medic', shell: [228, 228, 224], cloth: [130, 30, 35] },
-  null, // original desert
+  { name: 'hi-vis worker (yellow)', shell: [214, 222, 40], cloth: [44, 46, 50] },
 ];
 
 export class Pedestrians {
@@ -205,6 +206,7 @@ export class Pedestrians {
       const yaw = facingYaw(r.root);
       r.root.traverse((o) => {
         if (o.isMesh) {
+          if (/visor/i.test(o.name)) o.visible = false;
           o.castShadow = true;
           o.frustumCulled = false; // skinned bounds don't follow the animation
         }
@@ -218,7 +220,7 @@ export class Pedestrians {
 
     const tgt = rig(michelle.scene, michelle.animations);
     add(tgt, 'michelle', retargetViaTPose(src, tgt, walkSrc), retargetViaTPose(src, tgt, idleSrc), MICHELLE_OUTFITS, MICHELLE_REGIONS, 3);
-    add(src, 'soldier', inPlace(walkSrc), inPlace(idleSrc), SOLDIER_OUTFITS, SOLDIER_REGIONS, 1.2);
+    add(src, 'worker', inPlace(walkSrc), inPlace(idleSrc), SOLDIER_OUTFITS, SOLDIER_REGIONS, 0.25);
 
     for (const url of extraUrls) {
       try {
@@ -238,6 +240,24 @@ export class Pedestrians {
     }
     restInTPose(src);
     this.ready = true;
+  }
+
+  // Build every outfit's recoloured material up front (it reads back a large texture atlas, far too
+  // slow to do mid-drive when someone in a new outfit first appears). Returns the textures so the
+  // caller can upload them to the GPU while still loading.
+  prewarm() {
+    const textures = [];
+    for (const t of this.templates) {
+      const meshes = [];
+      t.root.traverse((o) => o.isSkinnedMesh && meshes.push(o));
+      for (const outfit of t.outfits) {
+        for (const mesh of meshes) {
+          const m = this.outfitMaterial(t, outfit, mesh);
+          if (m.map) textures.push(m.map);
+        }
+      }
+    }
+    return textures;
   }
 
   // Material for a template in a given outfit (built once, then shared).
@@ -280,6 +300,12 @@ export class Pedestrians {
     const dist = Math.hypot(sx - carX, sz - carZ);
     if (dist < SPAWN_MIN || dist > SPAWN_MAX) return;
 
+    const lead = this.make(w, s0, null);
+    if (Math.random() < PAIR_P && this.peds.length < this.target) this.make(w, s0, lead);
+  }
+
+  // One pedestrian on walkway w at arc length s0; `lead` makes it a companion walking alongside.
+  make(w, s0, lead) {
     let r = Math.random() * this.templates.reduce((a, t) => a + t.weight, 0);
     const t = this.templates.find((x) => (r -= x.weight) <= 0) || this.templates[0];
     const outfit = t.outfits[Math.floor(Math.random() * t.outfits.length)];
@@ -292,6 +318,10 @@ export class Pedestrians {
     const holder = new THREE.Group();
     holder.rotation.order = 'YXZ'; // yaw, then the fall tilt
     obj.scale.multiplyScalar(k);
+    // body build: slimmer or broader people, not one mannequin cloned down the street
+    const build = 0.92 + Math.random() * 0.16;
+    obj.scale.x *= build;
+    obj.scale.z *= build;
     obj.position.y = -t.minY * k;
     obj.rotation.y = -t.yaw; // make every model face +Z inside its holder
     holder.add(obj);
@@ -305,7 +335,7 @@ export class Pedestrians {
     idle.play();
     idle.weight = 0;
 
-    this.peds.push({
+    const p = {
       holder,
       mixer,
       walk,
@@ -316,14 +346,30 @@ export class Pedestrians {
       dir: Math.random() < 0.5 ? 1 : -1,
       side: Math.random() < 0.5 ? 1 : -1,
       lane: 1.1 + Math.random() * 1.6, // distance from the kerb
+      laneShift: 0, // stepping aside for someone coming the other way
       speed: 1.1 + Math.random() * 0.45,
+      pace: Math.random() * 100, // phase of small speed variations
+      pause: 0, // seconds left standing still
+      lead,
       stunned: 0,
       down: null,
+      mode: 'walk', // walk | wait | cross
+      done: new Set(), // junction decisions already taken (crossed / passed)
       offX: 0,
       offZ: 0,
       x: 0,
       z: 0,
-    });
+    };
+    if (lead) {
+      // walk beside the lead at their pace, on the kerb or the building side of them
+      p.dir = lead.dir;
+      p.side = lead.side;
+      p.speed = lead.speed;
+      p.lane = lead.lane + (lead.lane > 1.9 ? -0.62 : 0.62);
+      p.walk.time = lead.walk.time + 0.4;
+    }
+    this.peds.push(p);
+    return p;
   }
 
   remove(p) {
@@ -459,6 +505,112 @@ export class Pedestrians {
     return d ? Math.hypot(d.bx - d.startX, d.bz - d.startZ) : 0;
   }
 
+  // Vehicles (traffic and the player) that would reach point (x, z) within `secs`, or are on top of it.
+  trafficNear(x, z, secs, radius) {
+    const near = (vx, vz, h, v) => {
+      const dx = x - vx;
+      const dz = z - vz;
+      const d = Math.hypot(dx, dz);
+      if (d < radius) return true; // already in the way
+      if (v < 0.8 || d > 70) return false;
+      const along = dx * Math.sin(h) - dz * Math.cos(h); // closing distance along the vehicle's heading
+      const lat = Math.abs(dx * Math.cos(h) + dz * Math.sin(h));
+      return along > 0 && lat < radius + 2 && along / v < secs;
+    };
+    for (const c of this.traffic?.cars || []) if (near(c.x, c.z, c.heading, c.speed)) return true;
+    const pl = this.player;
+    return Boolean(pl && near(pl.x, pl.z, pl.heading, Math.abs(pl.speed)));
+  }
+
+  // Pedestrian at a junction on their sidewalk: maybe cross the main road on the near crosswalk, and
+  // cross the side street only on the walk phase (signals) or when no vehicle is coming.
+  // Returns whether the pedestrian keeps moving this frame.
+  atJunction(p, now) {
+    const tSec = now / 1000;
+    let next = null;
+    for (const e of p.way.junctions || []) {
+      const ds = (e.s - p.s) * p.dir;
+      if (ds > -1 && ds < 25 && !p.done.has(e.j) && (!next || ds < next.ds)) next = { j: e.j, s: e.s, ds };
+    }
+    if (!next) {
+      p.mode = 'walk';
+      return true;
+    }
+    const { j } = next;
+    const [ax, az, ai] = pointAt(p.way.line, next.s);
+    const seg = p.way.line.pts;
+    const fx = seg[ai + 1][0] - seg[ai][0];
+    const fz = seg[ai + 1][1] - seg[ai][1];
+    const fl = Math.hypot(fx, fz) || 1;
+    const [nx, nz] = p.way.line.nrm[ai];
+    const kerbOff = p.way.hw + p.lane;
+
+    // 1) Crosswalk across the main road, just before the junction.
+    const crossAt = j.r + 0.8;
+    const key = `${j.x},${j.z}:A`;
+    if (!p.done.has(key) && next.ds <= crossAt + 0.2) {
+      p.wantCross ??= Math.random() < CROSS_MAIN_P;
+      if (!p.wantCross) {
+        p.done.add(key);
+        p.wantCross = null; // decide afresh at the next junction
+      }
+      else {
+        // walk across while the side street has green (main road held), or a gap in traffic
+        let go;
+        if (j.kind === 'signal') {
+          const axis = signalAxis(j, nx, nz); // walking across the main road
+          go = signalState(j, axis, tSec) === 'green' && signalState(j, axis, tSec + 5) === 'green';
+        } else {
+          const cx = ax - (fx / fl) * crossAt * p.dir;
+          const cz = az - (fz / fl) * crossAt * p.dir;
+          go = !this.trafficNear(cx, cz, 6, kerbOff + 1);
+        }
+        if (go) {
+          p.done.add(key);
+          p.wantCross = null;
+          p.s = next.s - p.dir * crossAt;
+          p.mode = 'cross';
+          p.cross = { t: 0, len: 2 * kerbOff };
+          return true;
+        }
+        p.mode = 'wait';
+        return false;
+      }
+    }
+
+    // 2) The side street: only if one actually leaves on our side of the main road.
+    const sideArm = j.arms.some((a) => (a.ox * nx + a.oz * nz) * p.side > 0.6);
+    const waitAt = j.r - 0.9; // kerb of the side street
+    if (!sideArm) {
+      if (next.ds < 0) p.done.add(j);
+      p.mode = 'walk';
+      return true;
+    }
+    if (next.ds > waitAt + 0.15) {
+      p.mode = 'walk';
+      return true;
+    }
+    if (p.mode === 'crossingSide') {
+      if (next.ds < -(j.r - 0.9)) p.done.add(j);
+      return true;
+    }
+    let go;
+    if (j.kind === 'signal') {
+      const axis = signalAxis(j, fx / fl, fz / fl); // walking parallel to the main road's traffic
+      go = signalState(j, axis, tSec) === 'green' && signalState(j, axis, tSec + 4) === 'green';
+    } else {
+      const sx = ax + nx * p.side * kerbOff;
+      const sz = az + nz * p.side * kerbOff;
+      go = !this.trafficNear(sx, sz, 5, j.r);
+    }
+    if (go) {
+      p.mode = 'crossingSide';
+      return true;
+    }
+    p.mode = 'wait';
+    return false;
+  }
+
   update(dt, carX, carZ, carSpeed, carHeading, now) {
     if (!this.ready) return;
     if (this.peds.length < this.target && now - this.lastSpawn > 250) {
@@ -478,24 +630,71 @@ export class Pedestrians {
       }
       p.offX *= Math.max(0, 1 - dt * 0.4);
       p.offZ *= Math.max(0, 1 - dt * 0.4);
+      if (p.lead && (p.lead.down || !this.peds.includes(p.lead) || p.lead.way !== p.way)) p.lead = null; // on their own now
 
-      const moving = p.stunned <= 0;
+      let moving = p.stunned <= 0;
       p.stunned -= dt;
-      if (moving) {
-        p.s += p.dir * p.speed * dt;
-        if (p.s < 0 || p.s > p.way.line.length) {
-          p.dir = -p.dir; // turn around at the end of the block
-          p.s = Math.max(0, Math.min(p.way.line.length, p.s));
+      const pace = p.speed * (1 + 0.06 * Math.sin(now * 0.0007 + p.pace)); // nobody walks at a metronome pace
+      if (p.lead) {
+        // companions mirror their lead: same stretch of pavement, same stops and crossings
+        const L = p.lead;
+        moving = L.moving && p.stunned <= 0;
+        p.dir = L.dir;
+        p.side = L.side;
+        p.mode = L.mode;
+        p.pause = L.pause;
+        p.cross = L.cross ? { ...L.cross } : null;
+        p.s += (L.s - p.dir * 0.2 - p.s) * Math.min(1, dt * 3);
+      } else {
+        if (moving && p.mode === 'walk' && p.pause <= 0 && Math.random() < PAUSE_PER_S * dt) p.pause = 2 + Math.random() * 6;
+        if (p.pause > 0) {
+          p.pause -= dt;
+          moving = false;
+        }
+        if (moving && p.mode !== 'cross') moving = this.atJunction(p, now);
+      }
+      p.moving = moving;
+      if (moving && !p.lead) {
+        if (p.mode === 'cross') {
+          // stepping across the main road on the crosswalk: lateral position runs from one kerb to the other
+          p.cross.t = Math.min(1, p.cross.t + (pace * 1.1 * dt) / p.cross.len);
+          if (p.cross.t >= 1) {
+            p.side = -p.side;
+            p.mode = 'walk';
+            p.cross = null;
+          }
+        } else {
+          p.s += p.dir * pace * dt;
+          if (p.s < 0 || p.s > p.way.line.length) {
+            p.dir = -p.dir; // turn around at the end of the block
+            p.s = Math.max(0, Math.min(p.way.line.length, p.s));
+            p.done.clear();
+          }
         }
       }
       const [px, pz, i] = pointAt(p.way.line, p.s);
       const [nx, nz] = p.way.line.nrm[i];
-      const off = p.side * (p.way.hw + p.lane);
+      // step aside for someone walking the other way on the same pavement
+      let shift = 0;
+      if (p.mode === 'walk') {
+        for (const q of this.peds) {
+          if (q === p || q.way !== p.way || q.side !== p.side || q.dir === p.dir || q.down || q.lead === p || p.lead === q) continue;
+          const gap = (q.s - p.s) * p.dir;
+          if (gap < 0 || gap > 4) continue;
+          const dl = p.lane + p.laneShift - (q.lane + q.laneShift);
+          if (Math.abs(dl) < 0.75) shift = dl > 0 || (dl === 0 && p.pace > q.pace) ? 0.45 : -0.45;
+        }
+      }
+      p.laneShift += (shift - p.laneShift) * Math.min(1, dt * 2.5);
+      const kerbOff = p.way.hw + Math.max(0.5, p.lane + p.laneShift);
+      const off = p.cross ? p.side * kerbOff * (1 - 2 * p.cross.t) : p.side * kerbOff;
       p.x = px + nx * off + p.offX;
       p.z = pz + nz * off + p.offZ;
       const seg = p.way.line.pts;
-      const dx = (seg[i + 1][0] - seg[i][0]) * p.dir;
-      const dz = (seg[i + 1][1] - seg[i][1]) * p.dir;
+      let dx = (seg[i + 1][0] - seg[i][0]) * p.dir;
+      let dz = (seg[i + 1][1] - seg[i][1]) * p.dir;
+      if (p.cross) [dx, dz] = [-nx * p.side, -nz * p.side]; // face across the road
+      else if (p.pause > 0 && !p.lead) [dx, dz] = [nx * p.side + dx * 0.3, nz * p.side + dz * 0.3]; // turn to a shop window
       p.holder.position.set(p.x, 0, p.z);
       const targetYaw = Math.atan2(dx, dz);
       let dy = targetYaw - p.holder.rotation.y;
@@ -505,7 +704,7 @@ export class Pedestrians {
       const w = moving ? 1 : 0;
       p.walk.weight += (w - p.walk.weight) * Math.min(1, dt * 5);
       p.idle.weight = 1 - p.walk.weight;
-      p.walk.timeScale = p.speed / 1.25;
+      p.walk.timeScale = pace / 1.25;
       if (dCar < ANIMATE_WITHIN) p.mixer.update(dt);
     }
   }

@@ -9,16 +9,17 @@ const AMBIENT_C = 20;
 const approach = (cur, target, rate, dt) => cur + (target - cur) * (1 - Math.exp(-dt * rate));
 
 export class VehicleSignals {
-  constructor(saved = {}) {
+  constructor(saved = {}, tankL = TANK_L) {
+    this.tankL = tankL;
     this.tires = Object.fromEntries(
       WHEELS.map((w) => [w, { cold: saved.tires?.[w] ?? PLACARD_PSI + (Math.random() - 0.5) * 1.2, temp: AMBIENT_C, leak: 0, low: false }]),
     );
-    this.fuelL = saved.fuelL ?? TANK_L * (0.4 + Math.random() * 0.5);
+    this.fuelL = Math.min(tankL, saved.fuelL ?? tankL * (0.4 + Math.random() * 0.5));
     this.battery = 12.6;
     this.coolant = AMBIENT_C;
     this.load = 0;
     this.pto = false;
-    this.lowFuel = this.fuelL / TANK_L < 0.15;
+    this.lowFuel = this.fuelL / tankL < 0.15;
     this.overheat = false;
   }
 
@@ -43,7 +44,7 @@ export class VehicleSignals {
   }
 
   get fuelPct() {
-    return (this.fuelL / TANK_L) * 100;
+    return (this.fuelL / this.tankL) * 100;
   }
 
   puncture(wheel, psiPerSec = 1.5) {
@@ -60,8 +61,8 @@ export class VehicleSignals {
   }
 
   refuel() {
-    const added = TANK_L - this.fuelL;
-    this.fuelL = TANK_L;
+    const added = this.tankL - this.fuelL;
+    this.fuelL = this.tankL;
     this.lowFuel = false;
     return added;
   }
@@ -73,7 +74,7 @@ export class VehicleSignals {
 
     // Engine load and fuel burn (L/h): idle + PTO + road load.
     this.load = ctx.ignition ? Math.min(100, 12 + ctx.throttle * 70 + kph * 0.15 + (this.pto ? 35 : 0) + (ctx.boost ? 15 : 0)) : 0;
-    const lph = ctx.ignition ? 0.9 + (this.pto ? 3.2 : 0) + kph * 0.075 * (0.5 + 0.5 * ctx.throttle) + (ctx.boost ? 4 : 0) : 0;
+    const lph = (ctx.ignition ? 0.9 + (this.pto ? 3.2 : 0) + kph * 0.075 * (0.5 + 0.5 * ctx.throttle) + (ctx.boost ? 4 : 0) : 0) * (ctx.fuelFactor ?? 1);
     this.fuelL = Math.max(0, this.fuelL - (lph * dt) / 3600);
     if (!this.lowFuel && this.fuelPct < 15) {
       this.lowFuel = true;

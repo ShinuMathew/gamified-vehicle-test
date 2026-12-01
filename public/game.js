@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { Car } from './car.js';
-import { World, speedLimitMph, laneCenterOffset, signalState, signalAxis } from './world.js';
+import { World, speedLimitMph, laneCenterOffset, signalState, signalAxis, approachArm } from './world.js';
 import { setMaxAnisotropy, getTextures } from './textures.js';
 import { TelemetryClient, uuid } from './telemetry.js';
 import { Pedestrians } from './peds.js';
@@ -10,6 +10,8 @@ import { ParkedField } from './vehicles.js';
 import { DamageModel, Smoke } from './damage.js';
 import { VehicleSignals } from './signals.js';
 import { SkidMarks } from './skids.js';
+import { Adas } from './adas.js';
+import { TripRecorder, showTripReport } from './tripreport.js';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -49,8 +51,32 @@ const P = {
   rolling: 0.3,
   aero: 0.0009,
   wheelbase: 2.84,
+  latMax: 0.6,
   harshG: 0.4,
 };
+
+// ---------------------------------------------------------------------------
+// Vehicle catalogue: what you can pick before a ride. Each entry sets the handling (merged into P),
+// the cockpit position, the fuel tank, PTO capability and the profile reported in telemetry.
+// ---------------------------------------------------------------------------
+const CARS = {
+  concept: { label: 'Concept GT', cls: 'passenger_car', body: 'Sports coupé', icon: '🏎️', tankL: 55, pto: false, fuelFactor: 1.1,
+    phys: { accel: 4.2, boost: 7.0, maxFwd: 70, wheelbase: 2.8, hardBrake: 9.5, brakeTarget: 3.8, latMax: 0.66 } },
+  sedan: { label: 'Sedan', cls: 'passenger_car', body: 'Mid-size sedan', icon: '🚗', tankL: 60, pto: false, fuelFactor: 1, color: 0x2f5d8c,
+    cab: { y: 0, z: 0 }, phys: { accel: 3.4, boost: 5.6, maxFwd: 58, wheelbase: 2.85, hardBrake: 8.5, brakeTarget: 3.5, latMax: 0.6 } },
+  suv: { label: 'SUV', cls: 'passenger_car', body: 'Mid-size SUV', icon: '🚙', tankL: 70, pto: false, fuelFactor: 1.25, color: 0x3a3d42,
+    cab: { y: 0.28, z: -0.05 }, phys: { accel: 3.2, boost: 5.2, maxFwd: 55, wheelbase: 2.95, hardBrake: 8.0, brakeTarget: 3.4, latMax: 0.54 } },
+  taxi: { label: 'Taxi', cls: 'passenger_car', body: 'Yellow cab', icon: '🚕', tankL: 60, pto: false, fuelFactor: 1,
+    cab: { y: 0, z: 0 }, phys: { accel: 3.4, boost: 5.6, maxFwd: 55, wheelbase: 2.85, hardBrake: 8.5, brakeTarget: 3.5, latMax: 0.58 } },
+  pickup: { label: 'Pickup truck', cls: 'light_truck', body: 'Full-size pickup', icon: '🛻', tankL: 90, pto: true, fuelFactor: 1.45, color: 0x8b1e24,
+    cab: { y: 0.3, z: -0.35 }, phys: { accel: 3.0, boost: 5.0, maxFwd: 52, wheelbase: 3.55, hardBrake: 7.8, brakeTarget: 3.3, latMax: 0.5 } },
+  van: { label: 'Cargo van', cls: 'light_commercial_vehicle', body: 'High-roof van', icon: '🚐', tankL: 95, pto: true, fuelFactor: 1.6, color: 0xf2f2f0,
+    cab: { y: 0.45, z: -1.25 }, phys: { accel: 2.6, boost: 4.2, maxFwd: 45, wheelbase: 3.45, hardBrake: 7.5, brakeTarget: 3.2, latMax: 0.46 } },
+  boxtruck: { label: 'Box truck', cls: 'medium_duty_truck', body: '26 ft box truck', icon: '🚚', tankL: 190, pto: true, fuelFactor: 2.6, color: 0xf2f2f0,
+    cab: { y: 0.95, z: -2.65 }, phys: { accel: 1.9, boost: 3.0, maxFwd: 36, wheelbase: 4.8, hardBrake: 6.5, brakeTarget: 3.0, latMax: 0.38 } },
+};
+const CAR_ORDER = ['concept', 'sedan', 'suv', 'taxi', 'pickup', 'van', 'boxtruck'];
+const PAINTS = [0x8b1e24, 0xf2f2f0, 0x111214, 0x8e9196, 0x2f5d8c, 0x2f4a3a];
 
 // ---------------------------------------------------------------------------
 // Persistence
@@ -120,8 +146,15 @@ const state = {
 };
 
 let trip = null;
+let adas = null; // driver assistance (created once traffic and pedestrians exist)
+let frameNow = 0; // timestamp of the frame being simulated
 
-const signals = new VehicleSignals(store.get(`cv_sig_${vehicleId}`, {}));
+let carId = params.get('car') || store.get(`cv_car_${vehicleId}`, 'concept');
+if (!CARS[carId]) carId = 'concept';
+let carColor = store.get(`cv_color_${vehicleId}`, null);
+let profile = CARS[carId];
+Object.assign(P, profile.phys);
+const signals = new VehicleSignals(store.get(`cv_sig_${vehicleId}`, {}), profile.tankL);
 const IDLE_THRESHOLD_S = Math.max(10, Number(params.get('idle')) || 120); // long-idle alert after this
 const SPEEDING_TOLERANCE_MPH = 5;
 const SPEEDING_MIN_S = 5;
@@ -172,6 +205,32 @@ const collector = params.get('server')
     : null;
 const telem = new TelemetryClient({ endpoint: collector, vehicleId });
 
+// Trip report: every event of the current trip is recorded; when the trip ends the report opens.
+const MAP_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
+const tripRecorder = new TripRecorder();
+let lastReport = null;
+let reportView = null;
+telem.onEvent((ev) => {
+  const report = tripRecorder.record(ev);
+  if (!report) return;
+  lastReport = report;
+  try {
+    localStorage.setItem(`cv_last_report_${vehicleId}`, JSON.stringify(report));
+  } catch {
+    /* too big or private mode: the report still shows now */
+  }
+  if (report.end_reason !== 'app_closed') setTimeout(() => openTripReport(report), 0);
+});
+function openTripReport(report = lastReport) {
+  if (!report) {
+    toast('No finished trip yet — start the engine (I), drive, then switch it off');
+    return;
+  }
+  keys.clear();
+  reportView?.close();
+  reportView = showTripReport(report, { mapStyle: MAP_STYLE, onClose: () => (reportView = null) });
+}
+
 const r = (n, d) => Math.round(n * 10 ** d) / 10 ** d;
 
 function gear() {
@@ -192,6 +251,7 @@ function snapshot() {
     gear: gear(),
     engine_rpm: state.ignition ? Math.round(state.rpm) : 0,
     gps: { fix: gps.fix, satellites: gps.sats, hdop: gps.hdop, accuracy_m: gps.accuracy, signal_dbhz: gps.signal },
+    vehicle: { type: carId, model: profile.label, class: profile.cls, fuel_tank_l: profile.tankL, pto_capable: profile.pto },
     road: {
       on_road: state.onRoad,
       name: state.roadName || null,
@@ -200,6 +260,7 @@ function snapshot() {
     },
     signals: signals.snapshot(),
     vehicle_health: { damage_pct: Math.round(playerDamage?.damage ?? 0), airbag_deployed: airbagDeployed },
+    adas: adas ? adas.snapshot() : null,
   };
 }
 
@@ -253,6 +314,11 @@ function endTrip(reason) {
         harsh_cornering_count: trip.harshCorner,
         collision_count: trip.collisions,
         red_light_violation_count: trip.redLights || 0,
+        stop_sign_violation_count: trip.stopSigns || 0,
+        forward_collision_warning_count: trip.fcw || 0,
+        automatic_emergency_braking_count: trip.aeb || 0,
+        lane_departure_warning_count: trip.ldw || 0,
+        blind_spot_warning_count: trip.bsm || 0,
         speeding_count: trip.speeding,
         speeding_duration_s: r(trip.speedingS, 1),
         idle_duration_s: r(trip.idleS, 1),
@@ -335,7 +401,7 @@ function onCollision(v, hit) {
   if (isPed && playerDamage && hit.front && mph > 18) {
     // the body rides up: dents the bonnet, and the windscreen cracks at higher speed
     playerDamage.hit(new THREE.Vector3(hit.side * 0.6, 1.0, -car.halfLength + 1.3), new THREE.Vector3(0, -1, 0.35).normalize(), Math.min(0.6, mph / 70));
-    if (mph > 25) playerDamage.crackGlass(Math.min(1, mph / 45));
+    if (mph > 25) playerDamage.crackLater(Math.min(1, mph / 45), 0.3);
   }
   if (!isPed && !hit.scrape && mph > 27 && side !== 'center') signals.puncture(`${hit.front ? 'f' : 'r'}${side === 'left' ? 'l' : 'r'}`);
   const airbag = hit.front && mph > 20 && hit.object !== 'pedestrian'; // airbags fire on solid frontal impacts
@@ -436,6 +502,7 @@ function checkEvents(dt, now) {
     boost: held('ShiftLeft', 'ShiftRight'),
     latG: state.latG || 0,
     damage: playerDamage?.damage ?? 0,
+    fuelFactor: profile.fuelFactor,
   })) {
     telem.emit(ev.type, { ...snapshot(), ...ev.data }, tripId);
     toast(
@@ -451,6 +518,10 @@ let speedingCandidate = 0;
 
 function setPto(on, reason = 'driver') {
   if (on === signals.pto) return;
+  if (on && !profile.pto) {
+    toast(`The ${profile.label} has no power take-off — pick a pickup, van or box truck`);
+    return;
+  }
   if (on && (!state.ignition || Math.abs(state.speed) > 0.5)) {
     toast('PTO needs the engine running and the vehicle stopped');
     return;
@@ -494,6 +565,15 @@ const isTyping = () => ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeE
 
 addEventListener('keydown', (e) => {
   if (isTyping()) return;
+  if (selecting) {
+    if (e.code === 'Enter') startRide();
+    if (e.code === 'ArrowRight' || e.code === 'ArrowLeft') {
+      const i = (CAR_ORDER.indexOf(pendingCar) + (e.code === 'ArrowRight' ? 1 : -1) + CAR_ORDER.length) % CAR_ORDER.length;
+      pickCar(CAR_ORDER[i]);
+    }
+    e.preventDefault();
+    return;
+  }
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
   if (e.repeat) return;
   keys.add(e.code);
@@ -504,6 +584,13 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyR') service('repair');
   if (e.code === 'KeyF') service('refuel');
   if (e.code === 'KeyT') service('leak');
+  if (e.code === 'KeyZ' || e.code === 'KeyX' || e.code === 'KeyH') {
+    const side = { KeyZ: 'L', KeyX: 'R', KeyH: 'H' }[e.code];
+    adas.setSignal(adas.signal === side ? null : side, (state.heading * Math.PI) / 180);
+  }
+  if (e.code === 'KeyK') adasEvent(adas.toggleAcc(state.speed));
+  if (e.code === 'Equal' || e.code === 'NumpadAdd') adasEvent(adas.adjustAcc(5));
+  if (e.code === 'Minus' || e.code === 'NumpadSubtract') adasEvent(adas.adjustAcc(-5));
 });
 addEventListener('keyup', (e) => keys.delete(e.code));
 addEventListener('blur', () => keys.clear());
@@ -591,28 +678,51 @@ scene.add(ground);
 
 const car = new Car();
 scene.add(car.group);
-// Use a drop-in model at public/models/car.glb when present, otherwise the bundled concept car.
 const assets = fetch('api/assets')
   .then((r) => (r.ok ? r.json() : {}))
   .catch(() => ({}));
-assets
-  .then((a) => a.car_model || undefined)
-  .then((url) =>
-    car.loadModel(
-      url,
-      (e) => {
-        if (e.total) $('model-status').textContent = `Loading car model… ${Math.round((e.loaded / e.total) * 100)}%`;
-      },
-      { yawDeg: Number(params.get('carYaw')) || 0, length: Number(params.get('carLength')) || 4.8 },
-    ),
-  )
-  .then(() => $('model-status').remove())
-  .catch((err) => {
-    console.warn('car model failed to load; keeping the simple car', err);
-    $('model-status').remove();
-  })
-  .then(() => {
-    // Deformable body for crash damage (wheels, glass and interior stay intact).
+
+// Build the player's car for a catalogue entry (concept = glTF model, others = built-in bodies).
+let carLoad = Promise.resolve();
+async function applyCar(id, color) {
+  const a = await assets;
+  if (id === 'custom' && !a.car_model) id = 'concept';
+  carId = id;
+  profile = id === 'custom' ? { ...CARS.concept, label: 'Your car', icon: '⭐' } : CARS[id];
+  Object.assign(P, profile.phys);
+  signals.tankL = profile.tankL;
+  signals.fuelL = Math.min(signals.fuelL, profile.tankL);
+  if (!profile.pto && signals.pto) signals.pto = false;
+  car.clearModel();
+  playerDamage = null;
+  if (id === 'concept' || id === 'custom') {
+    const status = $('model-status') || document.body.appendChild(Object.assign(document.createElement('div'), { id: 'model-status' }));
+    status.textContent = 'Loading car model…';
+    try {
+      await car.loadModel(
+        id === 'custom' ? a.car_model : undefined,
+        (e) => e.total && (status.textContent = `Loading car model… ${Math.round((e.loaded / e.total) * 100)}%`),
+        { yawDeg: Number(params.get('carYaw')) || 0, length: Number(params.get('carLength')) || 4.8 },
+      );
+    } catch (err) {
+      console.warn('car model failed to load; using the sedan', err);
+      car.useBuiltIn('sedan', CARS.sedan.cab, color ?? CARS.sedan.color);
+    }
+    status.remove();
+  } else {
+    $('model-status')?.remove(); // built-in bodies need no download
+    car.useBuiltIn(id, profile.cab, id === 'taxi' ? undefined : color ?? profile.color);
+  }
+  car.setView(cameraMode);
+  // Deformable body for crash damage (wheels, glass and interior stay intact).
+  if (car.builtIn) {
+    const g = car.builtIn.group;
+    playerDamage = new DamageModel(car.group, {
+      include: (m) => m.parent === g && !m.userData.glass && m.geometry.type !== 'PlaneGeometry',
+      glass: (m) => m.parent === g && m.userData.glass,
+      strength: 1.6,
+    });
+  } else {
     const isPart = (o, re) => {
       for (let p = o; p && p !== car.group; p = p.parent) if (re.test(p.name)) return true;
       return false;
@@ -627,7 +737,91 @@ assets
       include: (m) => under(m) && !isGlass(m) && !isPart(m, /wheel|tire|tyre|interior|steer|engine/i),
       glass: (m) => under(m) && isGlass(m),
     });
-  });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle picker (shown before every ride; the car is previewed live in the scene behind it)
+// ---------------------------------------------------------------------------
+let selecting = false;
+let pendingCar = carId;
+let pendingColor = carColor;
+
+function specLine(c) {
+  const top = Math.round(c.phys.maxFwd * 2.237 * 0.85);
+  const zeroSixty = (26.8 / (c.phys.boost * 0.62)).toFixed(1); // flat out (Shift)
+  return `${top} mph · 0–60 ${zeroSixty}s · ${c.tankL} L${c.pto ? ' · PTO' : ''}`;
+}
+
+async function renderPicker() {
+  const a = await assets;
+  const ids = [...CAR_ORDER, ...(a.car_model ? ['custom'] : [])];
+  $('car-cards').innerHTML = ids
+    .map((id) => {
+      const c = id === 'custom' ? { ...CARS.concept, label: 'Your car', body: 'models/car.glb', icon: '⭐' } : CARS[id];
+      return `<button class="car-card${id === pendingCar ? ' sel' : ''}" data-id="${id}">
+        <span class="icon">${c.icon}</span><b>${c.label}</b><small>${c.body}</small><em>${specLine(c)}</em></button>`;
+    })
+    .join('');
+  const paintable = !['concept', 'custom', 'taxi'].includes(pendingCar);
+  $('car-colors').innerHTML = paintable
+    ? PAINTS.map((c) => `<button class="swatch${(pendingColor ?? CARS[pendingCar].color) === c ? ' sel' : ''}" data-c="${c}" style="background:#${c.toString(16).padStart(6, '0')}"></button>`).join('')
+    : '<small>Fixed livery</small>';
+}
+
+async function pickCar(id) {
+  pendingCar = id;
+  pendingColor = null;
+  await renderPicker();
+  carLoad = carLoad.then(() => applyCar(id, CARS[id]?.color));
+}
+
+function openPicker() {
+  if (state.ignition) return toast('Switch the engine off (I) before changing vehicle');
+  selecting = true;
+  pendingCar = carId;
+  pendingColor = carColor;
+  $('car-select').classList.remove('hidden');
+  document.body.classList.add('picking');
+  renderPicker();
+}
+
+async function startRide() {
+  if (!selecting) return;
+  await carLoad;
+  if (pendingCar !== carId) await (carLoad = applyCar(pendingCar, pendingColor ?? undefined));
+  const changed = store.get(`cv_car_${vehicleId}`, 'concept') !== pendingCar;
+  store.set(`cv_car_${vehicleId}`, pendingCar);
+  store.set(`cv_color_${vehicleId}`, pendingColor);
+  carColor = pendingColor;
+  if (changed) telem.emit('vehicle_selected', snapshot());
+  selecting = false;
+  $('car-select').classList.add('hidden');
+  document.body.classList.remove('picking');
+  chaseInit = false;
+  toast(`${profile.label} ready — press I to start the engine`);
+}
+
+$('car-cards').addEventListener('click', (e) => {
+  const b = e.target.closest('.car-card');
+  if (b) pickCar(b.dataset.id);
+});
+$('car-colors').addEventListener('click', (e) => {
+  const b = e.target.closest('.swatch');
+  if (!b) return;
+  pendingColor = Number(b.dataset.c);
+  car.builtIn?.paint.color.setHex(pendingColor);
+  if (car.builtIn) car.sharedPaint.color.setHex(pendingColor);
+  renderPicker();
+});
+$('cs-start').addEventListener('click', () => startRide());
+$('change-car-btn').addEventListener('click', () => {
+  $('change-car-btn').blur();
+  openPicker();
+});
+
+carLoad = applyCar(carId, carColor ?? undefined);
+openPicker();
 
 const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.08, 3000);
 let cameraMode = CAMERA_MODES.includes(store.get('cv_camera', 'chase')) ? store.get('cv_camera', 'chase') : 'chase';
@@ -686,8 +880,11 @@ $('camera-btn').addEventListener('click', () => {
 const world = new World(scene);
 const treeField = new TreeField(scene);
 const parkedField = new ParkedField(scene);
-const peds = new Pedestrians(scene, world, { count: params.has('peds') ? Number(params.get('peds')) : 40 });
-assets.then((a) => peds.load(a.people || [])).catch((err) => console.warn('pedestrians unavailable', err));
+const peds = new Pedestrians(scene, world, { count: params.has('peds') ? Number(params.get('peds')) : 16 });
+assets
+  .then((a) => peds.load(a.people || []))
+  .then(() => peds.prewarm().forEach((t) => renderer.initTexture(t)))
+  .catch((err) => console.warn('pedestrians unavailable', err));
 const smoke = new Smoke(scene);
 const skids = new SkidMarks(scene);
 let skidIntensity = 0;
@@ -716,8 +913,88 @@ function updateSkids() {
     skids.add(id, localX + fx * lon - fz * lat, localZ + fz * lon + fx * lat);
   }
 }
-const traffic = new Traffic(scene, world, { count: params.has('traffic') ? Number(params.get('traffic')) : 16, smoke });
-window.cvDrive = { state, telem, gps, world, scene, camera, peds, traffic, signals }; // handy for debugging from the console
+const traffic = new Traffic(scene, world, { count: params.has('traffic') ? Number(params.get('traffic')) : 10, smoke });
+peds.traffic = traffic; // pedestrians look for gaps in traffic before crossing
+adas = new Adas({ world, traffic, peds, enabled: params.get('adas') !== '0' && store.get('cv_adas', true) });
+window.cvDrive = { state, telem, gps, world, scene, camera, renderer, peds, traffic, signals, adas, treeField, parkedField, playerDamage: () => playerDamage }; // handy for debugging from the console
+
+// ---------------------------------------------------------------------------
+// Driver assistance (ADAS): events, alerts, chimes
+// ---------------------------------------------------------------------------
+const ADAS_TOAST = {
+  forward_collision_warning: (d) => `⚠️ Forward collision warning — ${d.target} ${d.distance_m} m ahead`,
+  automatic_emergency_braking: (d) => (d.phase === 'engaged' ? `🛑 Emergency braking — ${d.target} ahead` : null),
+  lane_departure_warning: (d) => `↔️ Lane departure ${d.side} (${d.line.replace('_', ' ')})`,
+  blind_spot_warning: (d) => `🚘 Vehicle in ${d.side} blind spot`,
+  adaptive_cruise_control: (d) => (d.state === 'disengaged' ? `Cruise off (${d.reason.replace('_', ' ')})` : `Adaptive cruise ${d.set_speed_mph} mph`),
+};
+const ADAS_COUNT = { forward_collision_warning: 'fcw', lane_departure_warning: 'ldw', blind_spot_warning: 'bsm' };
+function adasEvent(ev) {
+  if (!ev) return;
+  const d = ev.data;
+  telem.emit(ev.type, { ...snapshot(), ...d }, trip?.id ?? null);
+  if (trip) {
+    const k = ev.type === 'automatic_emergency_braking' ? (d.phase === 'engaged' ? 'aeb' : null) : ADAS_COUNT[ev.type];
+    if (k) trip[k] = (trip[k] || 0) + 1;
+  }
+  const msg = ADAS_TOAST[ev.type]?.(d);
+  if (msg) toast(msg);
+  if (ev.type === 'forward_collision_warning' || (ev.type === 'automatic_emergency_braking' && d.phase === 'engaged')) chime(1760, 4, 0.08);
+  else if (ev.type === 'lane_departure_warning' || ev.type === 'blind_spot_warning') chime(880, 2, 0.1);
+  else if (ev.type === 'adaptive_cruise_control') chime(d.state === 'disengaged' ? 520 : 990, 1, 0.07);
+  if (ev.type === 'automatic_emergency_braking' && d.phase === 'engaged') lastHarsh = frameNow; // the AEB stop isn't the driver's harsh braking
+}
+function chime(freq, times, len) {
+  if (!audio || muted) return;
+  const t0 = audio.ctx.currentTime;
+  for (let i = 0; i < times; i++) {
+    const o = audio.ctx.createOscillator();
+    const g = audio.ctx.createGain();
+    o.type = 'sine';
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(0, t0 + i * len * 2);
+    g.gain.linearRampToValueAtTime(0.12, t0 + i * len * 2 + 0.01);
+    g.gain.linearRampToValueAtTime(0, t0 + i * len * 2 + len);
+    o.connect(g).connect(audio.ctx.destination);
+    o.start(t0 + i * len * 2);
+    o.stop(t0 + i * len * 2 + len + 0.02);
+  }
+}
+function updateAdas(dt, now) {
+  const evs = adas.update(
+    dt,
+    {
+      x: localX, z: localZ, heading: (state.heading * Math.PI) / 180, speed: state.speed, yawRate: state.yawRate,
+      halfLength: car.halfLength, width: car.builtIn?.width ?? 1.95, steer: state.steer, brake: state.brake,
+      hardBrake: held('Space'), ignition: state.ignition, onRoad: state.onRoad,
+    },
+    now,
+  );
+  for (const ev of evs) adasEvent(ev);
+  // Indicators on the vehicle itself (built-in bodies have separate left / right lamps).
+  const blink = adas.signal && Math.floor(now / 380) % 2 ? 3 : 0;
+  const v = car.builtIn;
+  if (v) {
+    v.amberL.emissiveIntensity = adas.signal === 'L' || adas.signal === 'H' ? blink : 0;
+    v.amberR.emissiveIntensity = adas.signal === 'R' || adas.signal === 'H' ? blink : 0;
+  }
+}
+try {
+  lastReport = JSON.parse(localStorage.getItem(`cv_last_report_${vehicleId}`) || 'null');
+} catch {
+  lastReport = null;
+}
+$('report-btn').addEventListener('click', () => {
+  $('report-btn').blur();
+  openTripReport();
+});
+$('adas-btn').addEventListener('click', () => {
+  $('adas-btn').blur();
+  adas.enabled = !adas.enabled;
+  store.set('cv_adas', adas.enabled);
+  toast(adas.enabled ? '🛡 Driver assistance on (FCW · AEB · LDW · BSM)' : 'Driver assistance off');
+  telem.emit('adas_settings_changed', { ...snapshot(), enabled: adas.enabled }, trip?.id ?? null);
+});
 
 // ---------------------------------------------------------------------------
 // Physics
@@ -775,6 +1052,19 @@ function updatePhysics(dt, worldReady) {
   if (hard && speedAbs > 0.05) a -= dir * P.hardBrake;
   if (speedAbs > vmax) a -= dir * 2.5; // scrub speed gently when leaving the road
 
+  // Driver assistance: AEB brakes hard (overriding the throttle); ACC drives the pedals while the driver
+  // keeps their feet off them. Forward only.
+  const cmd = drive && v > -0.3 ? adas.command(frameNow, up) : null;
+  state.assistBrake = false;
+  if (cmd) {
+    const want = cmd.source === 'aeb' ? -Math.max(P.hardBrake, 8) : cmd.accel;
+    if (cmd.source === 'aeb' || (!down && !hard)) {
+      // never pushes the car backwards: at a standstill a braking command just holds it
+      a = want < 0 ? (v > 0.05 ? Math.min(cmd.source === 'aeb' ? a : Infinity, want) : 0) : Math.min(want, P.accel * Math.max(0, 1 - v / vmax));
+      state.throttle = Math.max(0, Math.min(1, want / P.accel));
+      state.assistBrake = want < -0.9;
+    }
+  }
   let nv = v + a * dt;
   if ((v > 0 && nv < 0) || (v < 0 && nv > 0)) nv = 0;
   // Static friction: without throttle (or S held to reverse from a stop) a slow car settles to rest
@@ -785,7 +1075,7 @@ function updatePhysics(dt, worldReady) {
   // Bicycle-model steering; less lock at speed, more with the hard brake.
   // Grip-limited steering: full input never asks the tyres for more than ~0.5 g sideways (0.75 g with
   // the hand/hard brake for tighter turns). At walking pace the wheels can reach full lock (~34°).
-  const latMax = (hard ? 0.8 : 0.6) * 9.81;
+  const latMax = (hard ? P.latMax + 0.2 : P.latMax) * 9.81;
   const steerMax = speedAbs > 0.5 ? Math.min(0.6, Math.atan((P.wheelbase * latMax) / (speedAbs * speedAbs))) : 0.6;
   state.steerAngle = state.steer * steerMax; // road-wheel angle (rad) — what the front wheels show
   const yaw = (nv * Math.tan(state.steerAngle)) / P.wheelbase;
@@ -849,7 +1139,7 @@ function updatePhysics(dt, worldReady) {
   state.accel += ((nv - v) / dt - state.accel) * (1 - Math.exp(-dt * 6));
   if (dist === 0 && Math.abs(nv) > 0) state.accel = 0;
   state.speed = nv;
-  state.braking = (state.brake > 0.05 && v > 0.3) || (hard && speedAbs > 0.3);
+  state.braking = (state.brake > 0.05 && v > 0.3) || (hard && speedAbs > 0.3) || state.assistBrake;
 
   state.lat += (dist * Math.cos(h)) / M_PER_DEG;
   state.lon += (dist * Math.sin(h)) / (M_PER_DEG * Math.cos((state.lat * Math.PI) / 180));
@@ -885,7 +1175,28 @@ function checkSignals(now) {
       }
     } else if (!inside && insideJunctions.has(j)) insideJunctions.delete(j);
   }
+  // Stop signs: track the lowest speed on the last ~15 m before the junction; rolling into the box
+  // faster than 5 mph from a stop-controlled approach is a violation.
+  for (const j of world.controlsNear(localX, localZ, 40)) {
+    const d = Math.hypot(localX - j.x, localZ - j.z);
+    const ahead = (j.x - localX) * fx + (j.z - localZ) * fz > 0;
+    let st = stopWatch.get(j);
+    if (d >= j.r && d < j.r + 16 && ahead) {
+      if (!st) stopWatch.set(j, (st = { min: Infinity, inside: false }));
+      st.min = Math.min(st.min, Math.abs(state.speed));
+    } else if (d < j.r && st && !st.inside) {
+      st.inside = true;
+      const arm = approachArm(j, fx, fz);
+      if (arm && arm.ctl === 'stop' && state.ignition && st.min > 2.2) {
+        const mph = Math.round(st.min * 2.237);
+        telem.emit('stop_sign_violation', { ...snapshot(), min_speed_mph: mph, junction_type: j.kind }, trip?.id ?? null);
+        if (trip) trip.stopSigns = (trip.stopSigns || 0) + 1;
+        toast(`🛑 Rolled through a stop sign (${mph} mph)`);
+      }
+    } else if (d > j.r + 20) stopWatch.delete(j);
+  }
 }
+const stopWatch = new Map();
 
 let lastFuelHint = 0;
 function outOfFuelHint() {
@@ -1032,7 +1343,13 @@ function updateCamera(dt, now) {
   }
   const lookBack = held('KeyB') ? Math.PI : 0;
 
-  if (cameraMode === 'chase') {
+  if (selecting) {
+    // Showroom: slow orbit around the car while the vehicle picker is open.
+    const a = now * 0.00022;
+    camera.position.set(carPos.x + Math.sin(a) * 7.5, 2.1, carPos.z + Math.cos(a) * 7.5);
+    camera.lookAt(carPos.x, 0.8, carPos.z);
+    camera.fov = 50;
+  } else if (cameraMode === 'chase') {
     // Orbit camera: yaw/pitch/distance are relative to the car, so the angle holds while driving.
     const yaw = view.yaw + lookBack;
     let dist = view.dist + speed * 0.035;
@@ -1071,7 +1388,7 @@ function updateCamera(dt, now) {
     // Cockpit / hood: rigidly attached to the car with a little head motion from g-forces.
     const lateral = THREE.MathUtils.clamp(-state.yawRate * state.speed * 0.006, -0.06, 0.06);
     const pitch = THREE.MathUtils.clamp(state.accel * 0.006, -0.05, 0.04);
-    const eye = cameraMode === 'cockpit' ? car.driverEye.clone() : new THREE.Vector3(0, 1.3, -1.25);
+    const eye = cameraMode === 'cockpit' ? car.driverEye.clone() : car.hoodEye.clone();
     eye.x += lateral + (road + crash) * wobble(29, 41);
     eye.y += (road + crash) * wobble(43, 61);
     car.group.updateMatrixWorld();
@@ -1104,7 +1421,7 @@ let minimap = null;
 try {
   minimap = new maplibregl.Map({
     container: 'minimap',
-    style: 'https://tiles.openfreemap.org/styles/liberty',
+    style: MAP_STYLE,
     center: [state.lon, state.lat],
     zoom: 16,
     interactive: false,
@@ -1328,6 +1645,7 @@ function updateHud() {
   alertsEl.classList.toggle('hidden', !warnings.length);
   $('idle').textContent = idleS > 1 ? `${Math.floor(idleS)} s${idleAlert ? ' ⚠' : ''}` : '—';
   $('camera-btn').textContent = `📷 ${CAMERA_LABEL[cameraMode]} (C)`;
+  updateAdasHud(performance.now());
 
   const link = $('link');
   if (!collector) {
@@ -1339,6 +1657,32 @@ function updateHud() {
   }
   $('sent').textContent = telem.sent.toLocaleString();
   $('queued').textContent = telem.queue.length.toLocaleString();
+}
+
+function updateAdasHud(now) {
+  const blink = Math.floor(now / 380) % 2 === 1;
+  const sig = adas.signal;
+  $('ind-l').classList.toggle('on', blink && (sig === 'L' || sig === 'H'));
+  $('ind-r').classList.toggle('on', blink && (sig === 'R' || sig === 'H'));
+  const acc = adas.acc;
+  const chip = $('acc-chip');
+  chip.textContent = acc.on ? `ACC ${acc.set}${acc.following && acc.gap !== null ? ` · ${Math.round(acc.gap)} m` : ''}` : 'ACC —';
+  chip.className = `chip ${acc.on ? (acc.following ? 'follow' : 'on') : ''}`;
+  const off = !adas.enabled;
+  $('fcw-chip').className = `chip ${off ? 'off' : adas.aeb ? 'alert' : adas.fcw ? 'alert' : 'on'}`;
+  $('fcw-chip').textContent = adas.aeb ? 'AEB' : 'FCW';
+  $('ldw-chip').className = `chip ${off ? 'off' : adas.ldw.left || adas.ldw.right ? 'amber' : 'on'}`;
+  for (const side of ['l', 'r']) {
+    const c = adas.bsm[side === 'l' ? 'left' : 'right'];
+    const indicating = sig === side.toUpperCase();
+    $(`bsm-${side}`).className = `chip bsm ${off ? 'off' : c ? (indicating ? 'alert' : 'amber') : ''}`;
+    $(`ldw-${side}`).classList.toggle('on', !off && adas.ldw[side === 'l' ? 'left' : 'right']);
+  }
+  const alert = $('fcw-alert');
+  alert.classList.toggle('hidden', off || !(adas.fcw || adas.aeb));
+  alert.classList.toggle('aeb', Boolean(adas.aeb));
+  alert.textContent = adas.aeb ? '🛑 EMERGENCY BRAKING' : '⚠ BRAKE!';
+  $('adas-btn').textContent = `🛡 Driver assist: ${adas.enabled ? 'on' : 'off'}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1383,6 +1727,8 @@ function frame(now) {
   if (ready && !$('loading').classList.contains('hidden')) $('loading').classList.add('hidden');
 
   [localX, localZ] = world.toLocal(state.lat, state.lon);
+  frameNow = now;
+  if (ready) updateAdas(dt, now);
   updatePhysics(dt, ready && !snapPending);
   [localX, localZ] = world.toLocal(state.lat, state.lon);
   checkHarsh(now);
@@ -1394,11 +1740,12 @@ function frame(now) {
   car.update(state, dt);
   updateSkids();
   car.updateCluster(Math.abs(state.speed) * MPS_TO_MPH, state.rpm, gear(), now);
+  peds.player = { x: localX, z: localZ, heading: (state.heading * Math.PI) / 180, speed: state.speed };
   peds.update(dt, localX, localZ, state.speed, state.heading, now);
-  traffic.update(dt, { x: localX, z: localZ, length: car.halfLength * 2, width: 2.0 }, peds.peds, now);
-  if ((playerDamage?.damage ?? 0) > 35 || signals.overheat) {
-    smoke.emit(car.group.localToWorld(new THREE.Vector3(0, 1.0, -car.halfLength + 0.9)), Math.min(1, (playerDamage?.damage ?? 50) / 100), dt);
-  }
+  traffic.update(dt, { x: localX, z: localZ, length: car.halfLength * 2, width: car.builtIn?.width ?? 2.0, speed: state.speed, heading: (state.heading * Math.PI) / 180 }, peds.peds, now);
+  playerDamage?.update(dt);
+  const smokeAmt = Math.max(playerDamage?.smoke ?? 0, signals.overheat ? 0.5 : 0);
+  if (smokeAmt > 0) smoke.emit(car.group.localToWorld(new THREE.Vector3(0, 1.0, -car.halfLength + 0.9)), smokeAmt, dt);
   smoke.update(dt);
   updateCamera(dt, now);
   renderer.render(scene, camera);

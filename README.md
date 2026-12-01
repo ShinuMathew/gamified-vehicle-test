@@ -17,12 +17,24 @@ test a vehicle-data platform with data you generate by actually driving.
     drawn.
   - Traffic lights stand at junctions where two or more tertiary-or-larger roads meet. Each has a
     two-phase cycle with amber and all-red, and the heads stand on the far side, US style.
+  - Every other junction gets US right-of-way signs from the road hierarchy. Where a bigger
+    through road meets smaller ones, the side roads get stop signs (yield signs for larger side
+    roads). Where no road dominates, such as two residential streets, it's an all-way stop.
+  - Vector tiles drop the vertices that streets share at many crossings, so junctions are recovered
+    geometrically: where two at-grade roads cross, or one ends on another. This roughly doubles the
+    junctions found in grid cities.
 - **Driving feel:**
   - Grip-limited, progressive steering.
   - Engine braking when you lift off.
   - The body rolls in turns, dives under braking and squats under acceleration.
   - Skid marks and tire squeal on hard cornering, extreme braking or a boosted launch.
   - A steady camera, without per-frame shake.
+- **Vehicle selection:** a showroom picker opens before every ride (and from **🚘 Change vehicle**
+  while the engine is off). Choose from the Concept GT, a sedan, SUV, taxi, pickup, cargo van or 26 ft
+  box truck, and pick a paint color. Each has its own acceleration, top speed, braking, grip,
+  wheelbase, fuel tank and fuel burn. The pickup, van and box truck can run PTO. The cockpit sits
+  where that vehicle's cab is. Telemetry reports the vehicle in `data.vehicle`, and a change of
+  vehicle sends `vehicle_selected`. `?car=boxtruck` (etc.) preselects one.
 - **Car:** the detailed [Car Concept](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CarConcept)
   glTF model. It has a modelled interior, so the cockpit camera sits in a real seat behind a steering
   wheel that turns with your input. The wheels spin and steer, and the brake lights work. The model
@@ -30,22 +42,53 @@ test a vehicle-data platform with data you generate by actually driving.
   stays if loading fails. There are three cameras: chase, cockpit and hood. Physics run in real units
   (m/s), and the cameras add a speed-based field of view and road vibration. The car stops at
   building walls and slows down off-road.
-- **Traffic:** 16 NPC vehicles by default (`?traffic=N`): sedans, SUVs, pickups, vans, box trucks,
+- **Traffic:** 10 NPC vehicles by default (`?traffic=N`): sedans, SUVs, pickups, vans, box trucks,
   buses and taxis in real-world paint colors. They drive the actual road network in the right-hand
-  lane at the road's speed limit.
-  - At junctions they follow smooth curves, choose their next road early and brake only for real
-    turns. Corner speed follows the turn radius.
-  - They stop at red lights, and at amber when they can stop comfortably, and keep their distance
-    from cars, your car and pedestrians ahead of them.
-- **Pedestrians:** animated people walk the sidewalks near you (40 by default, `?peds=N` to
-  change). There are about 13 costume profiles (denim, office wear, hi-vis worker, police, medic and
-  others), made by recoloring the clothing on the base characters. You can add your own Mixamo
-  characters in `public/models/people/`. They turn around at the end of a block and cross at
-  intersections. They don't dodge your car.
+  lane at the road's speed limit. The design follows open-source traffic simulators: the
+  [movsim / traffic-simulation.de](https://github.com/movsim/traffic-simulation-de) models, and SUMO's
+  right-of-way rules.
+  - **Car following:** the Intelligent Driver Model (IDM). Each driver has its own acceleration,
+    comfortable braking, time headway and standstill gap, and trucks and buses are slower and leave
+    more room. Cars ahead, your car, pedestrians and stop lines are all leaders, so cars queue,
+    close up and pull away naturally.
+  - **Signals:** cars stop for red, and for amber when they can stop comfortably. A driver who can't
+    stop in time carries on through. Left turns on green wait for a gap in oncoming traffic.
+  - **Stop and yield signs:** cars come to a full stop, then pull out when nothing on the main road
+    would reach the junction within about 4.5 s.
+  - **All-way stops:** cars stop, then go in arrival order.
+  - **Junction box:** no one enters while a crossing vehicle is still in it, and a car that has been
+    given the junction reserves it until it has left.
+  - **Crossing paths** are resolved by who reaches the conflict point first.
+  - **Blocked lanes:** a car stuck behind your parked car or a wreck pulls around it once the other
+    side of the road is clear.
+  - **Turn signals:** cars blink ahead of planned turns, and show hazard lights after a crash.
+  - **Turns:** smooth curves through junctions, with the next road chosen early and corner speed
+    set by the turn radius.
+- **Vehicle models:** traffic, parked cars and the player's built-in vehicles share procedural bodies
+  lofted through cross-sections: rounded corners, wheel arches cut into the sills, a narrower
+  glasshouse with A/B/C pillars, windscreen and rear window, clear-coat paint, mirrors, grille,
+  wrap-round lamps, door shut lines and handles, plates, rocker cladding and five-spoke alloys. Each
+  is about 8k triangles in 20 meshes. Parked cars are instanced, four meshes per body type.
+- **Parked cars:** about 1 kerb space in 5 is taken. Some block faces have no parking at all.
+- **Pedestrians:** animated people walk the sidewalks near you (16 by default, `?peds=N` to
+  change). Michelle wears 8 recoloured outfits; the armoured Soldier rig only appears as the odd
+  hi-vis road worker, with the visor hidden. Builds and heights vary. You can add your own Mixamo
+  characters in `public/models/people/`; this is the way to get truly realistic people, since no
+  freely licensed realistic rigged humans are on a public CDN.
+  - About 30% walk in pairs, side by side at the same pace.
+  - People occasionally stop on the pavement for a few seconds (phone, shop window).
+  - Walking pace varies, and people step aside for someone coming the other way.
+  - They appear at least 35 m away, so nobody pops into view next to you.
+  - They turn around at the end of a block.
+  - At junctions they wait at the kerb. At signals they cross on the walk phase (parallel traffic
+    green). Elsewhere they cross when no vehicle (traffic or yours) is about to arrive.
+  - About a third of them cross the main road on the crosswalk.
+  - Traffic stops for people in the road, including when turning. They don't dodge your car.
 - **Collisions and damage:** buildings, tree trunks, light poles, traffic vehicles and pedestrians
   are all solid.
-  - Crashes dent the bodywork where you hit, crack the glass, and make the engine smoke as damage
-    builds up.
+  - Crashes dent the bodywork where you hit. The metal folds in over about 0.4 s, and the glass
+    cracks as it finishes. The damage percentage counts at once.
+  - Engine smoke starts about 2.5 s after damage passes 35%, then thickens over 3 s.
   - Hard side impacts can puncture a tire. A flat makes the car pull to that side and limits its
     speed.
   - Damage above 60% puts the car into limp mode.
@@ -61,6 +104,37 @@ test a vehicle-data platform with data you generate by actually driving.
     The collision event reports `injury_severity`. Nothing graphic is shown (no blood or wounds).
   - Your car is damaged too: a bumper dent, a hood dent above 18 mph, and a cracked windshield above
     25 mph. A person barely slows the car down. Traffic stops for anyone lying in the road.
+- **Driver assistance (ADAS):** simulated sensors read the game world.
+  - **Forward collision warning (FCW):** a flashing BRAKE! banner and chime when something in your
+    predicted path is closing too fast. Triggers when time-to-collision is under 2.4 s and stopping
+    would need more than 3 m/s². Covers traffic, pedestrians, parked cars, trees, poles and walls.
+  - **Automatic emergency braking (AEB):** brakes at full force when time-to-collision drops under
+    1.15 s and you haven't braked enough, then holds the car for a moment after stopping.
+  - **Adaptive cruise control (ACC):** `K` sets cruise at your speed (at least 15 mph), and `+` / `−`
+    change it by 5 mph. It follows the vehicle ahead with a 1.6 s time gap, stops behind it and
+    pulls away with it. Pressing `W` overrides it; braking, AEB or ignition off cancel it.
+  - **Lane departure warning (LDW):** above 20 mph, crossing a centre line, lane line or road edge
+    without the indicator on flashes that side of the screen and chimes. It stays quiet near
+    junctions and while you're steering.
+  - **Blind-spot monitoring (BSM):** shows amber for a vehicle alongside or just behind in the next
+    lane, and turns red with a chime if you indicate towards it.
+  - **Indicators:** `Z` / `X` for left / right and `H` for hazards. They blink on the car and in the
+    HUD, and cancel themselves after the turn.
+  - **🛡 Driver assist** turns FCW, AEB, LDW and BSM on or off (remembered per browser; `?adas=0`
+    starts with it off). ACC works either way.
+- **Trip report:** switching the ignition off (or jumping to another place) opens a report of the
+  trip just finished:
+  - start and end time, duration, distance, average and max speed, start and end road, odometer,
+    fuel used, idle and PTO time, damage at the end, and a simple safety score;
+  - the route drawn on the map from the trip's GPS samples, with start and end markers and every
+    event pinned where it happened;
+  - per-type counts, and a timeline of every event in the trip with time, detail, road and speed
+    (click one to fly the map to it).
+
+  **⬇ Download report** saves a self-contained HTML file: a map snapshot, the tables, and the full
+  report JSON embedded as `#trip-data`. **Download JSON** saves just the data. **📄 Last trip
+  report** reopens the most recent one (kept per vehicle in `localStorage`). The report is built
+  from the same events the collector receives.
 - **Your own car model:** save a `.glb` as `public/models/car.glb` and reload. The game scales it to
   4.8 m, puts it on the ground and finds its wheels and steering wheel by name. See
   `public/models/README.md`.
@@ -95,11 +169,15 @@ terminal as they happen.
 | `Q` / `E` | Orbit left / right (in the cockpit, turn your head) |
 | `B` (hold) | Look back |
 | `V` or double-click | Reset the view |
-| `P` | Power take-off on / off (engine running and stopped only) |
+| `P` | Power take-off on / off (engine running and stopped only; pickup, van and box truck) |
 | `R` | Repair the vehicle and reinflate the tires (when stopped) |
 | `F` | Refuel to full (when stopped) |
 | `T` | Simulate a slow leak in a random tire |
 | `M` | Engine sound on / off |
+| `Z` / `X` | Left / right indicator (self-cancels after the turn) |
+| `H` | Hazard lights |
+| `K` | Adaptive cruise control on / off |
+| `+` / `−` | Cruise set speed ±5 mph |
 
 **Camera angle:** the angle you set is relative to the car, so it holds while you drive and turn.
 The chase camera won't go inside buildings. It pulls in, and if it's still blocked it rises above
@@ -200,7 +278,12 @@ Every event uses the same envelope, and every event's `data` includes a full veh
       "battery_voltage": 14.05, "coolant_temp_c": 88, "engine_load_pct": 31,
       "pto_active": false
     },
-    "vehicle_health": { "damage_pct": 0, "airbag_deployed": false }
+    "vehicle_health": { "damage_pct": 0, "airbag_deployed": false },
+    "vehicle": { "type": "boxtruck", "model": "Box truck", "class": "medium_duty_truck", "fuel_tank_l": 190, "pto_capable": true },
+    "adas": {
+      "enabled": true, "acc_active": true, "acc_set_speed_mph": 30, "acc_following": true,
+      "lead_distance_m": 21.4, "time_gap_s": 2.6, "aeb_active": false, "turn_signal": null
+    }
   }
 }
 ```
@@ -208,8 +291,8 @@ Every event uses the same envelope, and every event's `data` includes a full veh
 **Signal simulation:**
 - **Tires:** pressure follows tire temperature (the ideal gas law), which rises with speed and
   cornering. Leaks and punctures bleed pressure off.
-- **Fuel:** burn rate depends on idle, load, speed and PTO use, from a 60 L tank. The level is saved
-  per vehicle.
+- **Fuel:** burn rate depends on idle, load, speed, PTO use and the vehicle type (a box truck burns
+  about 2.6× a sedan), from that vehicle's tank (55–190 L). The level is saved per vehicle.
 - **Battery:** about 14 V with the alternator charging, about 12.6 V at rest.
 - **Coolant:** warms to about 90 °C, and runs hot when the front of the car is badly damaged.
 - **Speed limits:** OpenStreetMap vector tiles don't include posted limits, so the default US limit
@@ -233,6 +316,14 @@ Every event uses the same envelope, and every event's `data` includes a full veh
 | `low_fuel` | Fuel below 15% | `fuel_level_pct` |
 | `engine_overheat` | Coolant above 110 °C | `coolant_temp_c` |
 | `red_light_violation` | Entering a signalized junction while your direction is red (above about 4.5 mph) | `signal_state` |
+| `stop_sign_violation` | Entering a junction from a stop-sign approach without slowing below 5 mph in the last ~15 m | `min_speed_mph`, `junction_type` (`priority` / `allway`) |
+| `forward_collision_warning` | FCW alert (3 s cooldown) | `ttc_s`, `distance_m`, `relative_speed_mph`, `target` (vehicle type, `pedestrian`, `parked_vehicle`, `tree`, `pole`, `building`) |
+| `automatic_emergency_braking` | AEB engages, then again when it releases | `phase` (`engaged` / `released`); engaged: `ttc_s`, `distance_m`, `speed_mph`, `target`; released: `initial_speed_mph`, `final_speed_mph`, `duration_s` |
+| `lane_departure_warning` | Crossing a line above 20 mph without the indicator (5 s cooldown per side) | `side`, `line` (`centre_line` / `lane_line` / `road_edge`), `lateral_speed_mps`, `road_class` |
+| `blind_spot_warning` | Indicating towards a vehicle in the blind spot (4 s cooldown) | `side`, `vehicle`, `other_vehicle_id`, `turn_signal_on` |
+| `adaptive_cruise_control` | ACC engaged, set speed changed or disengaged | `state`, `set_speed_mph`, `reason` (`driver`, `driver_brake`, `aeb`, `ignition_off`) |
+| `adas_settings_changed` | **🛡 Driver assist** toggled | `enabled` |
+| `vehicle_selected` | Starting a ride in a different vehicle than last time | – (see `vehicle`) |
 | `refuel` / `vehicle_repaired` | `F` / `R` keys | `fuel_added_l`, `fuel_before_pct` / `damage_repaired_pct` |
 | `vehicle_reset` | **Reset vehicle** button, after the `trip_end` (`reason: vehicle_reset`) and `ignition_off` | – |
 | `trip_end` | Ignition off, teleport (`relocated`) or tab closed (`app_closed`) | `reason`, `trip` summary (below) |
@@ -242,7 +333,9 @@ Every event uses the same envelope, and every event's `data` includes a full veh
 `trip_end.data.trip` contains `start_time`, `end_time`, `start_location`, `end_location`,
 `duration_s`, `distance_km`, `distance_mi`, `start_odometer_km`, `end_odometer_km`,
 `avg_speed_mph`, `max_speed_mph`, `harsh_braking_count`, `harsh_acceleration_count`,
-`harsh_cornering_count`, `collision_count`, `red_light_violation_count`, `speeding_count`, `speeding_duration_s`, `idle_duration_s`,
+`harsh_cornering_count`, `collision_count`, `red_light_violation_count`, `stop_sign_violation_count`,
+`forward_collision_warning_count`, `automatic_emergency_braking_count`, `lane_departure_warning_count`,
+`blind_spot_warning_count`, `speeding_count`, `speeding_duration_s`, `idle_duration_s`,
 `pto_duration_s` and `fuel_used_l`.
 
 **GPS realism:** reported positions carry a correlated error that scales with HDOP. Satellite count
@@ -256,7 +349,8 @@ the GPS-reported position.
   kept in `localStorage`, so you can keep driving the same car between sessions.
 - To run several cars at once, open extra tabs with `?vehicle=<ID>`, for example
   `http://127.0.0.1:8787/?vehicle=FLEET-002`.
-- Other URL parameters: `?lat=..&lon=..&heading=..` sets the start position. `?peds=N` and
+- Other URL parameters: `?car=sedan|suv|taxi|pickup|van|boxtruck|concept` preselects a vehicle.
+  `?lat=..&lon=..&heading=..` sets the start position. `?adas=0` starts with driver assist off. `?peds=N` and
   `?traffic=N` set the number of pedestrians and traffic vehicles (0 turns them off). `?idle=60` sets
   the long-idle threshold in seconds. `?carYaw=180` and `?carLength=4.6` adjust a drop-in car model. `?interval=500` sets
   the location sample rate in ms. `?server=http://host:port` sends telemetry to a collector on a
@@ -274,9 +368,11 @@ public/world.js      Vector-tile streaming → roads, markings, buildings, parks
 public/textures.js   Procedural asphalt, concrete, grass and facade textures
 public/car.js        Car: bundled glTF model, drop-in model auto-fit, fallback car and cockpit
 public/trees.js      Procedural trees (broadleaf and palm) with level-of-detail rendering
-public/peds.js       Pedestrians: costumes, drop-in characters, sidewalk walking, knockdowns, retargeting
-public/traffic.js    Traffic AI: lane following, junction routing, gap keeping, crash reactions
-public/vehicles.js   Traffic vehicle bodies (sedan, SUV, pickup, van, box truck, bus, taxi)
+public/peds.js       Pedestrians: costumes, drop-in characters, sidewalks, crosswalks, knockdowns, retargeting
+public/traffic.js    Traffic AI: IDM car following, right of way (signals, stop/yield, all-way), turn signals
+public/vehicles.js   Lofted vehicle bodies (sedan, SUV, pickup, van, box truck, bus, taxi) for traffic, parked cars and the player
+public/tripreport.js Trip recorder and end-of-trip report (map, timeline, HTML / JSON download)
+public/adas.js       Driver assistance: FCW, AEB, ACC, lane departure and blind-spot monitoring
 public/damage.js     Crash deformation, cracked glass, engine smoke
 public/skids.js      Tyre skid marks
 public/signals.js    TPMS, fuel, battery, coolant, engine load and PTO simulation
@@ -293,7 +389,7 @@ Unity Fan. Khronos logos and trademarks are not covered by that license, so the 
 steering-wheel emblem and the licence plate, and replaces the tyre sidewall texture at load time.
 The game also swaps the glass material for plain transparency and re-pivots the wheels.
 
-Pedestrian models: "Soldier" and "Michelle" from the [three.js examples](https://github.com/mrdoob/three.js/tree/r160/examples/models/gltf).
+Pedestrian models: "Michelle" and "Soldier" (hi-vis workers only) from the [three.js examples](https://github.com/mrdoob/three.js/tree/r160/examples/models/gltf).
 Both are originally from Adobe Mixamo, whose characters and animations are free to use in personal
 and commercial projects. Michelle uses Soldier's walk and idle animations, retargeted at load time. The costume variants are
 made in the browser by recoloring their textures. Address search uses the public

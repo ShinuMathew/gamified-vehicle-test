@@ -51,6 +51,9 @@
       <button type="submit">Go</button>
     </form>
     <button id="camera-btn" type="button" title="Drag the view to look around · scroll to zoom · V or double-click resets">📷 Chase (C)</button>
+    <button id="change-car-btn" type="button" title="Pick a different vehicle (engine off)">🚗 Change vehicle</button>
+    <button id="report-btn" type="button" title="Open the report of the last finished trip">📄 Last trip report</button>
+    <button id="adas-btn" type="button" title="Forward collision warning, emergency braking, lane departure and blind-spot alerts">🛡 Driver assist: on</button>
     <button id="reset-btn" type="button" title="Start over with a brand-new vehicle">↺ Reset vehicle</button>
     <hr />
     <div class="row"><label>Collector</label><span id="link" class="pill off">offline</span></div>
@@ -66,6 +69,18 @@
 
   <div id="alerts" class="hidden"></div>
   <div id="limit-sign" class="hidden"><small>SPEED<br />LIMIT</small><b id="limit-value">25</b></div>
+  <div id="adas-bar">
+    <span id="ind-l" class="ind">◀</span>
+    <span id="bsm-l" class="chip bsm" title="Blind-spot monitor, left">◢ BSM</span>
+    <span id="acc-chip" class="chip" title="Adaptive cruise control: K on/off, +/- set speed">ACC —</span>
+    <span id="fcw-chip" class="chip" title="Forward collision warning / emergency braking">FCW</span>
+    <span id="ldw-chip" class="chip" title="Lane departure warning">LDW</span>
+    <span id="bsm-r" class="chip bsm" title="Blind-spot monitor, right">BSM ◣</span>
+    <span id="ind-r" class="ind">▶</span>
+  </div>
+  <div id="fcw-alert" class="hidden">⚠ BRAKE!</div>
+  <div id="ldw-l" class="ldw-edge left"></div>
+  <div id="ldw-r" class="ldw-edge right"></div>
   <section id="speedo">
     <div id="gear">P</div>
     <div id="speed">0</div>
@@ -85,6 +100,10 @@
     <span><kbd>Drag</kbd><kbd>Q</kbd><kbd>E</kbd> look</span>
     <span><kbd>B</kbd> look back</span>
     <span><kbd>V</kbd> reset view</span>
+    <span><kbd>Z</kbd><kbd>X</kbd> indicators</span>
+    <span><kbd>H</kbd> hazards</span>
+    <span><kbd>K</kbd> cruise</span>
+    <span><kbd>+</kbd><kbd>−</kbd> set speed</span>
     <span><kbd>P</kbd> PTO</span>
     <span><kbd>R</kbd> repair</span>
     <span><kbd>F</kbd> refuel</span>
@@ -94,6 +113,16 @@
 
   <div id="start-hint" class="hidden">Press <kbd>I</kbd> to start the engine</div>
   <div id="toast"></div>
+  <div id="car-select" class="hidden">
+    <div class="cs-panel">
+      <div class="brand">GAMIFIED<span>VEHICLE TEST</span></div>
+      <h2>Choose your vehicle</h2>
+      <div id="car-cards"></div>
+      <div class="cs-row"><label>Paint</label><div id="car-colors"></div></div>
+      <button id="cs-start" type="button">Start the ride ▶</button>
+      <p class="cs-hint">← → to browse · Enter to start. Telemetry reports the vehicle's type, class and tank size; PTO events only come from work vehicles.</p>
+    </div>
+  </div>
   <div id="model-status">Loading car model…</div>
   <div id="loading"><div><div class="spinner"></div><span id="loading-text">Loading map data…</span></div></div>
   <div id="attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors · <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> · OpenMapTiles · Car: <a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/CarConcept" target="_blank" rel="noopener">Car Concept</a> (Khronos, CC-BY 4.0)</div>

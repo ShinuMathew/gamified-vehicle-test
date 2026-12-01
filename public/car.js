@@ -3,6 +3,7 @@
 // Units are metres; forward is -Z, up is +Y.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { buildVehicle } from './vehicles.js';
 
 export const CAR_MODEL_URL =
   'https://cdn.jsdelivr.net/gh/KhronosGroup/glTF-Sample-Assets@e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea/Models/CarConcept/glTF-Binary/CarConcept.glb';
@@ -39,6 +40,7 @@ export class Car {
     this.interior = new THREE.Group();
     this.sprung.add(this.exterior, this.shared, this.interior);
     this.driverEye = new THREE.Vector3(-0.37, 1.24, 0.22);
+    this.hoodEye = new THREE.Vector3(0, 1.3, -1.25);
     this.halfLength = 2.4;
     this.wheels = [];
 
@@ -113,6 +115,9 @@ export class Car {
     const hood = box(1.74, 0.06, 1.45, paint, 0, 1.0, -1.55);
     hood.rotation.x = -0.06;
     this.shared.add(hood);
+    this.hoodMesh = hood;
+    this.sharedPaint = paint;
+    this.sharedColor = paint.color.getHex();
     for (const x of [-1, 1]) {
       this.shared.add(box(0.06, 0.12, 0.2, paint, x * 0.98, 1.08, -0.72));
       this.shared.add(box(0.03, 0.1, 0.17, chrome, x * 1.0, 1.08, -0.72));
@@ -131,11 +136,13 @@ export class Car {
     it.add(box(0.26, 0.34, 0.95, trim, 0, 0.72, -0.25)); // centre console
     it.add(box(0.3, 0.18, 0.02, new THREE.MeshStandardMaterial({ color: 0x0a1a2a, emissive: 0x0d2a44, emissiveIntensity: 0.6 }), 0, 0.9, -0.625)); // infotainment
     for (const x of [-0.87, 0.87]) {
-      it.add(box(0.07, 0.5, 1.6, soft, x, 0.82, -0.1)); // door cards
+      it.add(box(0.07, 0.68, 1.6, soft, x, 0.74, -0.1)); // door cards (down to the floor)
       it.add(box(0.12, 0.04, 1.6, trim, x * 0.97, 1.08, -0.1)); // sill
       it.add(beam([x * 0.92, 1.08, -0.98], [x * 0.75, 1.47, -0.3], 0.07, trim)); // A-pillar
       it.add(box(0.07, 0.42, 0.1, trim, x * 0.95, 1.27, 0.5)); // B-pillar
     }
+    it.add(box(1.72, 0.04, 2.2, new THREE.MeshStandardMaterial({ color: 0x1e1f22, roughness: 1 }), 0, 0.42, -0.05)); // carpet
+    it.add(box(1.72, 0.5, 0.04, trim, 0, 0.64, -1.15)); // firewall / footwell
     it.add(box(1.6, 0.03, 1.4, liner, 0, 1.49, 0.3)); // headliner
     it.add(box(1.55, 0.07, 0.08, liner, 0, 1.46, -0.33)); // header rail
     it.add(box(0.24, 0.07, 0.025, trim, 0, 1.38, -0.4)); // rear-view mirror
@@ -167,6 +174,7 @@ export class Car {
     wheelTilt.add(box(0.07, 0.07, 0.3, trim, 0, 0, -0.17)); // column
     it.add(wheelTilt);
 
+    this.fallbackWheels = this.wheels;
     this.setView('chase');
     this._lastCluster = 0;
   }
@@ -337,8 +345,70 @@ export class Car {
     return this;
   }
 
+  // Remove the current model and go back to the bare placeholder (used when switching vehicles).
+  clearModel() {
+    if (this.model) {
+      this.sprung.remove(this.model);
+      this.model.traverse((o) => o.geometry?.dispose?.());
+    }
+    this.model = null;
+    this.builtIn = null;
+    this.steeringModel = null;
+    this.brakeMats = [];
+    this.wheels = this.fallbackWheels;
+    this.interior.position.set(0, 0, 0);
+    this.shared.position.set(0, 0, 0);
+    this.hoodMesh.scale.z = 1;
+    this.hoodMesh.position.z = -1.55;
+    this.sharedPaint.color.setHex(this.sharedColor);
+    this.driverEye.set(-0.37, 1.24, 0.22);
+    this.hoodEye.set(0, 1.3, -1.25);
+    this.halfLength = 2.4;
+    this.sprung.rotation.set(0, 0, 0);
+    this.setView(this.view);
+  }
+
+  // Drive one of the built-in body types (same bodies as traffic). The shared cockpit interior is moved
+  // to suit the cab (higher in SUVs and trucks, further forward in vans and box trucks).
+  useBuiltIn(type, cab = { y: 0, z: 0 }, color) {
+    const v = buildVehicle(type, 0.37);
+    if (color !== undefined) v.paint.color.setHex(color);
+    const holder = new THREE.Group();
+    holder.add(v.group);
+    this.sprung.add(holder);
+    this.model = holder;
+    this.builtIn = v;
+    this.halfLength = v.length / 2;
+    this.wheels = v.wheels.map((spin) => {
+      spin.rotation.order = 'YXZ'; // steer about the vertical first, then spin about the axle
+      return { spin, pivot: spin, front: spin.position.z < 0, builtIn: true };
+    });
+    this.brakeMats = [v.tail];
+    v.tail.userData.base = 0.5;
+    this.interior.position.set(0, cab.y, cab.z);
+    // From the driver's seat the body shell is hidden (it cuts through the dash); the cockpit's own hood
+    // and mirrors stand in for it, painted to match and trimmed so the hood ends at the vehicle's nose.
+    this.shared.position.set(0, cab.y, cab.z);
+    this.sharedPaint.color.copy(v.paint.color);
+    const room = -0.83 + cab.z + this.halfLength - 0.05; // hood rear edge to the front bumper
+    this.hoodMesh.scale.z = Math.min(1, Math.max(0.2, room / 1.45));
+    this.hoodMesh.position.z = -0.83 - (1.45 * this.hoodMesh.scale.z) / 2;
+    this.driverEye.set(-0.37, 1.24 + cab.y, 0.22 + cab.z);
+    this.hoodEye.set(0, 1.3 + cab.y, Math.max(-this.halfLength + 0.1, -1.25 + cab.z * 1.15));
+    this.setView(this.view);
+    return this;
+  }
+
   setView(mode) {
     this.view = mode;
+    if (this.builtIn) {
+      // In the cockpit the shell is swapped for the interior + its hood; outside views show the shell.
+      const inside = mode === 'cockpit';
+      this.exterior.visible = false;
+      this.shared.visible = this.interior.visible = inside;
+      this.model.visible = !inside;
+      return;
+    }
     if (this.model) {
       this.exterior.visible = this.shared.visible = this.interior.visible = false;
       this.model.visible = true;
@@ -401,7 +471,10 @@ export class Car {
     for (const w of this.wheels) {
       // Front wheels show the actual road-wheel angle from the physics (less lock at speed), max ~34°.
       const angle = THREE.MathUtils.clamp(s.steerAngle ?? s.steer * 0.55, -0.6, 0.6);
-      if (w.model) {
+      if (w.builtIn) {
+        w.spin.rotation.x = -s.wheelSpin;
+        w.spin.rotation.y = w.front ? angle : 0;
+      } else if (w.model) {
         // model frame: x = left, y = rearward, z = up
         w.spin.rotation.x = s.wheelSpin;
         if (w.front) w.pivot.rotation.z = angle;

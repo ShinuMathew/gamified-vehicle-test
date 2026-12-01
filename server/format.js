@@ -60,6 +60,14 @@ export function makeFormatter({ color = true } = {}) {
     vehicle_repaired: (s) => c.green(s),
     vehicle_reset: (s) => c.bold(c.magenta(s)),
     red_light_violation: (s) => c.bold(c.red(s)),
+    stop_sign_violation: (s) => c.bold(c.red(s)),
+    vehicle_selected: (s) => c.bold(c.cyan(s)),
+    forward_collision_warning: (s) => c.bold(c.red(s)),
+    automatic_emergency_braking: (s) => c.bold(c.red(s)),
+    lane_departure_warning: (s) => c.bold(c.yellow(s)),
+    blind_spot_warning: (s) => c.bold(c.yellow(s)),
+    adaptive_cruise_control: (s) => c.blue(s),
+    adas_settings_changed: (s) => c.blue(s),
   };
 
   const ICON = {
@@ -68,6 +76,8 @@ export function makeFormatter({ color = true } = {}) {
     harsh_cornering: '↻', speeding_start: '▲', speeding_end: '▽', long_idle_start: '⏱', long_idle_end: '⏱',
     pto_engaged: '⚙', pto_disengaged: '⚙', tire_pressure_low: '◎', low_fuel: '⛽', engine_overheat: '♨',
     refuel: '⛽', vehicle_repaired: '✓', vehicle_reset: '↺', red_light_violation: '🚦',
+    stop_sign_violation: '🛑', vehicle_selected: '🚘', forward_collision_warning: '⚠', automatic_emergency_braking: '⛔',
+    lane_departure_warning: '↔', blind_spot_warning: '◩', adaptive_cruise_control: '⏩', adas_settings_changed: '🛡',
   };
 
   function locationPart(d) {
@@ -115,7 +125,9 @@ export function makeFormatter({ color = true } = {}) {
         ` · avg ${fmtNum(t.avg_speed_mph)} mph · max ${fmtNum(t.max_speed_mph)} mph` +
         ` · harsh brake ${t.harsh_braking_count ?? 0} · harsh accel ${t.harsh_acceleration_count ?? 0} · harsh corner ${t.harsh_cornering_count ?? 0}` +
         `\n${pad33}collisions ${t.collision_count ?? 0} · speeding ${t.speeding_count ?? 0}× (${duration(t.speeding_duration_s)}) · idle ${duration(t.idle_duration_s)}` +
-        ` · PTO ${duration(t.pto_duration_s)} · fuel used ${fmtNum(t.fuel_used_l, 2)} L`;
+        ` · PTO ${duration(t.pto_duration_s)} · fuel used ${fmtNum(t.fuel_used_l, 2)} L` +
+        `\n${pad33}ADAS: FCW ${t.forward_collision_warning_count ?? 0} · AEB ${t.automatic_emergency_braking_count ?? 0}` +
+        ` · lane departure ${t.lane_departure_warning_count ?? 0} · blind spot ${t.blind_spot_warning_count ?? 0}`;
     } else if (type === 'harsh_braking' || type === 'harsh_acceleration') {
       line += `\n${' '.repeat(33)}${c.red(`${fmtNum(d.g_force, 2)} g (${fmtNum(d.accel_mps2, 2)} m/s²)`)}`;
     } else if (type === 'collision') {
@@ -145,6 +157,19 @@ export function makeFormatter({ color = true } = {}) {
       line += `\n${pad33}${c.yellow(`fuel ${fmtNum(d.fuel_level_pct)}%`)}`;
     } else if (type === 'engine_overheat') {
       line += `\n${pad33}${c.red(`coolant ${d.coolant_temp_c} °C`)}`;
+    } else if (type === 'forward_collision_warning') {
+      line += `\n${pad33}${c.red(`${d.target} ${fmtNum(d.distance_m)} m ahead · TTC ${fmtNum(d.ttc_s, 2)} s · closing ${fmtNum(d.relative_speed_mph)} mph`)}`;
+    } else if (type === 'automatic_emergency_braking') {
+      line +=
+        d.phase === 'engaged'
+          ? `\n${pad33}${c.red(`engaged for ${d.target} ${fmtNum(d.distance_m)} m ahead · TTC ${fmtNum(d.ttc_s, 2)} s at ${fmtNum(d.speed_mph)} mph`)}`
+          : `\n${pad33}released · ${fmtNum(d.initial_speed_mph)} → ${fmtNum(d.final_speed_mph)} mph in ${fmtNum(d.duration_s, 2)} s`;
+    } else if (type === 'lane_departure_warning') {
+      line += `\n${pad33}${c.yellow(`${d.side} over the ${String(d.line).replace('_', ' ')} · ${fmtNum(d.lateral_speed_mps, 2)} m/s sideways`)}`;
+    } else if (type === 'blind_spot_warning') {
+      line += `\n${pad33}${c.yellow(`${d.vehicle} in the ${d.side} blind spot while indicating`)}`;
+    } else if (type === 'adaptive_cruise_control') {
+      line += `\n${pad33}${d.state}${d.reason ? ` (${d.reason})` : ''} · set ${d.set_speed_mph} mph`;
     } else if (type === 'refuel') {
       line += `\n${pad33}added ${fmtNum(d.fuel_added_l)} L (was ${fmtNum(d.fuel_before_pct)}%)`;
     }

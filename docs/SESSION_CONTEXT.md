@@ -44,6 +44,9 @@ The scope grew in later iterations to cover:
 | 7 | Restart from scratch | **Reset vehicle** button and `vehicle_reset` event |
 | 8 | Control the camera angle | Orbit, zoom and free look: drag, wheel, Q/E, B, V or double-click. The chase camera avoids buildings |
 | 9 | Front tires look off or tilted | Two fixes, below. A later report of "still tilted" could not be reproduced (see §8) |
+| 10 | GTA-like traffic, roads and pedestrians; proper traffic system; pick a car before the ride | Researched open-source traffic sims (movsim / traffic-simulation.de, SUMO, CARLA papers). Traffic rewritten on the **Intelligent Driver Model** with US right of way: signals, stop and yield signs, all-way stops (FIFO), junction-box reservations, permissive lefts, conflict-point yielding, a deadlock breaker, passing parked obstacles, and turn signals. **Hidden junctions recovered** from tile geometry. Stop and yield signs drawn. Pedestrians wait at kerbs and cross on the walk phase or a gap. Player `stop_sign_violation`. **Vehicle picker** with seven vehicle profiles (handling, tank, fuel burn, PTO, cab position) and a `vehicle` block in telemetry |
+| 11 | Fewer people, cars and parked cars; more real pedestrians; slightly delayed damage; better car models; ADAS | Defaults cut to 10 traffic cars and 16 pedestrians, parked cars to about 1 kerb space in 5 (some block faces empty). **Vehicle bodies rebuilt** as lofted cross-sections with wheel arches, glasshouse, pillars, details and alloys, merged per material (20 meshes, about 8k triangles). Pedestrians: Soldier only as a hi-vis worker, varied builds, pairs, pauses, side-stepping, spawn at 35 m or more, outfit textures baked at load. Damage folds in over 0.4 s, glass cracks after, smoke after 2.5 s. **ADAS** (`adas.js`): FCW, AEB, ACC, LDW, BSM, player indicators, HUD and telemetry. Instance uploads limited to the used range (p99 frame 80 → 14 ms) |
+| 12 | Trip summary report when a trip stops: start/end time, all events, overall path | `tripreport.js`: a `TripRecorder` listens to the telemetry stream (so the report matches what the platform receives), keeps the trip's GPS path and every event, and on `trip_end` opens a report: MapLibre route with event pins, stats, per-type counts, safety score and a clickable timeline. Downloadable as self-contained HTML (map snapshot + embedded JSON) or JSON; last report reopenable from the panel |
 
 ## 3. Architecture
 
@@ -137,6 +140,9 @@ Every event's `data` carries a full snapshot:
 - `road` (including `speed_limit_mph`)
 - `signals`
 - `vehicle_health`
+- `vehicle` (`type`, `model`, `class`, `fuel_tank_l`, `pto_capable`)
+- `adas` (`enabled`, `acc_active`, `acc_set_speed_mph`, `acc_following`, `lead_distance_m`,
+  `time_gap_s`, `aeb_active`, `turn_signal`)
 
 Event types:
 
@@ -150,6 +156,10 @@ Event types:
 - `pto_engaged`, `pto_disengaged`
 - `tire_pressure_low`, `low_fuel`, `engine_overheat`
 - `refuel`, `vehicle_repaired`, `vehicle_reset`
+- `red_light_violation`, `stop_sign_violation`
+- `vehicle_selected`
+- `forward_collision_warning`, `automatic_emergency_braking` (`phase` engaged / released),
+  `lane_departure_warning`, `blind_spot_warning`, `adaptive_cruise_control`, `adas_settings_changed`
 
 The README has the full field-level tables.
 
@@ -190,6 +200,11 @@ The README has the full field-level tables.
 | Traffic headlights hidden | Lights sat inside the bevelled body | Placed from the profile's real ends |
 | Front tires splayed while driving | Drawn wheels turned up to 31° while the physics steered about 13° | Wheels driven by the physics `steerAngle` |
 | Front tires tilted when straight | **The glTF ships its front wheels turned 30° (showroom pose)** | Straighten each wheel's axle at load |
+| Traffic ran stop signs on most residential corners | Tile simplification drops the vertex a straight street shares with its cross streets, so only about 40% of junctions were in the graph | `findHiddenJunctions()` in world.js: segment crossings and T-ends become shared nodes |
+| Two cars entered an all-way stop together | A car cleared to go didn't count as occupying the box until it was inside it | `inJ` reservation from clearance until the car leaves |
+| Built-in vehicles' cockpit showed the body shell through the dash; box truck eye inside the cargo box | Single-sided shell around a shared interior; cab offsets | Shell hidden in the cockpit, shared hood and mirrors placed and painted per vehicle, cabin floor added |
+| Frame hitch every 500 ms (70–140 ms) | Tree and parked-car fields re-uploaded their whole instance buffers (up to 20k trees each) on every refresh | `addUpdateRange` to upload only the instances in use; parked details merged into one vertex-coloured mesh |
+| Hitches of up to 230 ms while pedestrians spawned | Each new outfit recoloured a 2k texture atlas on the CPU mid-drive | `Pedestrians.prewarm()` bakes all outfits at load and uploads them with `renderer.initTexture` |
 | Chase camera clipped into the car | Building avoidance pulled the camera to 2.5 m and also counted trees | Buildings only, at least 3.8 m, then rise |
 
 ## 7. How it was tested
@@ -214,10 +229,21 @@ The README has the full field-level tables.
   top, front, both sides, the rear, driving straight and steering both ways show all four wheels
   vertical, axles at 0°, and centered on their pivots within 1 cm. This needs a screenshot from the
   user to reproduce.
-- **Pedestrians.** Only two base characters, with outfits made by recoloring. Michelle's walk is
-  borrowed from Soldier. Realistic variety needs Mixamo drop-ins in `public/models/people/`.
-- **Traffic.** No traffic lights, stop signs, turn signals or lane changes. Cars pass through each
-  other at junctions (no right-of-way). They despawn beyond 340 m.
+- **Pedestrians.** Effectively one base character (Michelle) in 8 recoloured outfits, plus the odd
+  hi-vis worker. No freely licensed realistic rigged humans are on a public CDN (the three.js FBX
+  sample is a mannequin). Realistic variety needs Mixamo drop-ins in `public/models/people/`.
+- **ADAS.** Sensors are idealised (they read the world directly, no sensor noise or field-of-view
+  limits). Lane geometry is estimated from road class, so LDW lines won't match every real street.
+  There's no lane-keeping steering assist.
+- **Traffic.**
+  - No lane changes (MOBIL) on multi-lane roads. Cars keep the lane they spawned in, except to pass
+    a parked obstacle.
+  - Right of way is inferred from road class, because OpenMapTiles carries no signal or stop-sign
+    tags, so it won't match every real corner.
+  - Cars meeting a red light right after spawning or turning can brake firmly (up to about 6 m/s²).
+  - They despawn beyond 340 m.
+  - QA soak test (Park Slope, 30 cars, 114 s): no overlaps, no jumps, no stop longer than a red
+    phase.
 - **World.** The ground is flat (no elevation). Bridges are at ground level, tunnels are skipped. Lane
   counts are estimated. Speed limits are class defaults.
 - **Physics.** Arcade bicycle model with no tire slip or suspension. Collisions use three bumper

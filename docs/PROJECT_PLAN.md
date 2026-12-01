@@ -94,8 +94,21 @@ Goal: get the data into the real platform the way vehicles would send it.
       the label stream (precision, recall, latency).
 
 ### Phase 4: Realism and experience (ongoing, in priority order)
-- [ ] **Traffic rules:** traffic signals and stop signs (from OpenStreetMap where tagged), right of
-      way at junctions, lane changes, turn signals, parked cars.
+- [x] **Traffic rules:** inferred signals, stop and yield signs, all-way stops, right of way, IDM
+      car following, turn signals, parked cars, and pedestrians using crosswalks.
+      Still open: MOBIL lane changes, and real signal and stop tags (needs a source with OSM
+      `highway=traffic_signals` / `stop` nodes; OpenMapTiles drops them).
+- [x] **Vehicle selection:** seven player profiles with their own handling, fuel and PTO capability,
+      reported in telemetry. Next: licensed glTF bodies per profile.
+- [x] **Trip report:** end-of-trip report with route map, event timeline, stats and HTML / JSON
+      download. Next: the same report served by the collector (`/api/trips/:id/report`) for any
+      vehicle, and fleet roll-ups.
+- [x] **Driver assistance (ADAS):** FCW, AEB, ACC (stop and go), lane departure and blind-spot
+      monitoring with indicators, HUD and telemetry. Next: lane-keeping assist, traffic-sign
+      recognition, driver-monitoring signals, and labelling ADAS events in the scenario ground truth.
+- [x] **Density and look:** fewer traffic cars (10), pedestrians (16) and parked cars (about 1 space
+      in 5); lofted vehicle bodies; pedestrian pairs, pauses and side-stepping; progressive crash
+      dents with delayed smoke.
 - [ ] **World:**
   - terrain elevation (DEM), bridges and tunnels
   - time of day and night lighting with streetlights and headlights

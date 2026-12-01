@@ -326,8 +326,12 @@ export class TreeField {
       for (const lod of ['near', 'far']) {
         for (const im of set[lod]) {
           im.count = counts[v][lod];
-          im.instanceMatrix.needsUpdate = true;
-          im.instanceColor.needsUpdate = true;
+          // upload only the instances in use (the buffers hold up to 20k trees)
+          for (const attr of [im.instanceMatrix, im.instanceColor]) {
+            attr.clearUpdateRanges?.();
+            attr.addUpdateRange?.(0, Math.max(1, im.count) * attr.itemSize);
+            attr.needsUpdate = true;
+          }
         }
       }
     });

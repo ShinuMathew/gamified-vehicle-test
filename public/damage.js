@@ -7,6 +7,8 @@ const _m = new THREE.Matrix4();
 const _p = new THREE.Vector3();
 const _d = new THREE.Vector3();
 const _v = new THREE.Vector3();
+const DENT_S = 0.4; // how long a crumple takes to fold in
+const SMOKE_DELAY_S = 2.5; // engine smoke starts this long after heavy damage
 
 export class DamageModel {
   // root: the vehicle group (its local frame: forward -Z, up +Y).
@@ -17,6 +19,8 @@ export class DamageModel {
     this.meshes = [];
     this.glass = [];
     this.damage = 0; // 0..100
+    this.pending = []; // crumples still being applied (metal folds over a few frames, not instantly)
+    this.since = null; // seconds since damage first got bad enough to smoke
     root.traverse((o) => {
       if (!o.isMesh || o.isInstancedMesh || o.isSkinnedMesh) return;
       if (glass(o)) {
@@ -31,9 +35,56 @@ export class DamageModel {
   }
 
   // point / dir in the root's local frame; severity 0..1. Returns the damage added (0..100 scale).
+  // The damage figure counts at once; the panels fold in over ~0.4 s and the glass cracks as they finish.
   hit(point, dir, severity) {
+    this.pending.push({ point: point.clone(), dir: dir.clone(), severity, t: -0.05, done: 0, glass: severity > 0.45 });
+    const added = Math.min(100 - this.damage, severity * 45);
+    this.damage += added;
+    return added;
+  }
+
+  // Cracks the glass after `delay` seconds (used for a pedestrian thrown onto the windscreen).
+  crackLater(severity, delay = 0.25) {
+    this.pending.push({ severity, t: -delay, done: 0, glassOnly: true });
+  }
+
+  // Advance the crumples in progress. Call every frame.
+  update(dt) {
+    if (this.damage > 35) this.since = (this.since ?? 0) + dt;
+    else this.since = null;
+    if (!this.pending.length) return;
+    for (const job of this.pending) {
+      job.t += dt;
+      if (job.t <= 0) continue;
+      if (job.glassOnly) {
+        this.crackGlass(job.severity);
+        job.done = 1;
+        continue;
+      }
+      // ease-out: most of the fold happens early, the last of it settles
+      const f = 1 - (1 - Math.min(1, job.t / DENT_S)) ** 2;
+      if (f > job.done) {
+        this.deform(job.point, job.dir, job.severity, f - job.done);
+        job.done = f;
+      }
+      if (job.done >= 1 && job.glass) {
+        this.crackGlass(job.severity);
+        job.glass = false;
+      }
+    }
+    this.pending = this.pending.filter((j) => j.done < 1 || j.glass);
+  }
+
+  // How much smoke to show (0..1): starts a couple of seconds after the damage, then builds.
+  get smoke() {
+    if (this.since === null || this.since < SMOKE_DELAY_S) return 0;
+    return Math.min(1, (this.since - SMOKE_DELAY_S) / 3) * Math.min(1, this.damage / 100);
+  }
+
+  // Apply `part` (0..1) of a crumple.
+  deform(point, dir, severity, part) {
     const radius = 0.5 + severity * 0.9;
-    const depth = (0.04 + severity * 0.32) * this.strength;
+    const depth = (0.04 + severity * 0.32) * this.strength * part;
     this.root.updateMatrixWorld(true);
     _inv.copy(this.root.matrixWorld).invert();
     for (const { mesh } of this.meshes) {
@@ -71,10 +122,6 @@ export class DamageModel {
         mesh.geometry.computeBoundingSphere();
       }
     }
-    if (severity > 0.45) this.crackGlass(severity);
-    const added = Math.min(100 - this.damage, severity * 45);
-    this.damage += added;
-    return added;
   }
 
   crackGlass(severity) {
@@ -103,6 +150,8 @@ export class DamageModel {
       }
     }
     this.damage = 0;
+    this.pending = [];
+    this.since = null;
   }
 }
 

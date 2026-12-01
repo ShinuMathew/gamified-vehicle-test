@@ -51,6 +51,20 @@ export function signalAxis(j, dx, dz) {
   return Math.abs(Math.cos(a - j.axisA)) > Math.SQRT1_2 ? 'A' : 'B';
 }
 
+// Road hierarchy used for right of way at unsignalised junctions.
+export const ROAD_RANK = { motorway: 6, trunk: 5, primary: 4, secondary: 3, tertiary: 2, minor: 1, service: 0, track: 0 };
+
+// The arm of junction j that traffic travelling along (fx, fz) arrives from (the arm pointing back at it).
+export function approachArm(j, fx, fz) {
+  let best = null;
+  let bestDot = 0.5;
+  for (const a of j.arms) {
+    const d = -(a.ox * fx + a.oz * fz);
+    if (d > bestDot) [best, bestDot] = [a, d];
+  }
+  return best;
+}
+
 export function signalState(j, axis, tSec) {
   const t = (((tSec + j.offset) % SIGNAL_CYCLE) + SIGNAL_CYCLE) % SIGNAL_CYCLE;
   if (axis === 'A') return t < 13 ? 'green' : t < 16 ? 'amber' : 'red';
@@ -262,6 +276,132 @@ function makeLine(pts) {
     nrm.push([-dz / len, dx / len]);
   }
   return { pts, cum, nrm, length: cum[cum.length - 1] };
+}
+
+// Vector tiles simplify geometry, so a straight avenue often loses the vertices it shared with the
+// streets that cross it or end on it: the junction is visible but not in the road graph. Recover them
+// geometrically — where segments of two different at-grade roads cross, or a road ends on another —
+// insert a shared vertex into both and register it as a junction node.
+function findHiddenJunctions(roads, nodes) {
+  const CELL = 24;
+  const grid = new Map();
+  const segs = [];
+  roads.forEach((road, ri) => {
+    if (road.bridge || (road.cls === 'motorway' && !road.ramp)) return;
+    const pts = road.line.pts;
+    for (let k = 0; k < pts.length - 1; k++) {
+      const [ax, az] = pts[k];
+      const [bx, bz] = pts[k + 1];
+      const seg = { ri, k, ax, az, bx, bz };
+      const i = segs.push(seg) - 1;
+      for (let gx = Math.floor(Math.min(ax, bx) / CELL); gx <= Math.floor(Math.max(ax, bx) / CELL); gx++) {
+        for (let gz = Math.floor(Math.min(az, bz) / CELL); gz <= Math.floor(Math.max(az, bz) / CELL); gz++) {
+          const key = gx * 100003 + gz;
+          let list = grid.get(key);
+          if (!list) grid.set(key, (list = []));
+          list.push(i);
+        }
+      }
+    }
+  });
+
+  // Known junction nodes by position, so a recovered junction reuses an existing node where there is one.
+  const nodeGrid = new Map();
+  const nkey = (x, z) => Math.floor(x / 4) * 100003 + Math.floor(z / 4);
+  const addNode = (node) => {
+    const k = nkey(node.x, node.z);
+    if (!nodeGrid.has(k)) nodeGrid.set(k, []);
+    nodeGrid.get(k).push(node);
+  };
+  for (const n of nodes.values()) addNode(n);
+  const nodeNear = (x, z, r) => {
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        for (const n of nodeGrid.get((Math.floor(x / 4) + dx) * 100003 + Math.floor(z / 4) + dz) || []) {
+          if (Math.hypot(n.x - x, n.z - z) < r) return n;
+        }
+      }
+    }
+    return null;
+  };
+
+  const inserts = new Map(); // road index → [{ k, t, x, z, node }]
+  const seen = new Set();
+  const SNAP = 1.0; // metres: a road that stops this close to another still meets it
+  for (const list of grid.values()) {
+    for (let a = 0; a < list.length; a++) {
+      for (let b = a + 1; b < list.length; b++) {
+        const P = segs[list[a]];
+        const Q = segs[list[b]];
+        if (P.ri === Q.ri) continue;
+        const pairKey = list[a] < list[b] ? `${list[a]}:${list[b]}` : `${list[b]}:${list[a]}`;
+        if (seen.has(pairKey)) continue;
+        seen.add(pairKey);
+        const rx = P.bx - P.ax, rz = P.bz - P.az;
+        const sx = Q.bx - Q.ax, sz = Q.bz - Q.az;
+        const den = rx * sz - rz * sx;
+        if (Math.abs(den) < 1e-6) continue; // parallel
+        const lp = Math.hypot(rx, rz), lq = Math.hypot(sx, sz);
+        const qx = Q.ax - P.ax, qz = Q.az - P.az;
+        const t = (qx * sz - qz * sx) / den;
+        const u = (qx * rz - qz * rx) / den;
+        if (t < -SNAP / lp || t > 1 + SNAP / lp || u < -SNAP / lq || u > 1 + SNAP / lq) continue;
+        // Overshoot past a segment end only counts at the road's own end (a T), not at an inner vertex.
+        const outside = (tt, seg, len) => {
+          const pts = roads[seg.ri].line.pts;
+          if (tt < 0) return seg.k !== 0;
+          if (tt > 1) return seg.k + 1 !== pts.length - 1;
+          return false;
+        };
+        if (outside(t, P, lp) || outside(u, Q, lq)) continue;
+        const tc = Math.max(0, Math.min(1, t));
+        const x = P.ax + rx * tc;
+        const z = P.az + rz * tc;
+        let node = nodeNear(x, z, 2.5);
+        if (!node) {
+          node = { x, z, deg: 0, endpoint: false, hw: 0, sidewalk: false, roads: 0, recovered: true };
+          nodes.set(`r${x.toFixed(1)},${z.toFixed(1)}`, node);
+          addNode(node);
+        }
+        for (const [seg, tt] of [[P, t], [Q, u]]) {
+          if (!inserts.has(seg.ri)) inserts.set(seg.ri, []);
+          inserts.get(seg.ri).push({ k: seg.k, t: Math.max(0, Math.min(1, tt)), x, z, node });
+        }
+      }
+    }
+  }
+
+  for (const [ri, list] of inserts) {
+    const road = roads[ri];
+    const { pts: old, cum } = road.line;
+    // Every vertex, old and new, keyed by arc length along the road.
+    const verts = old.map((p, idx) => ({ s: cum[idx], p, node: road.nodes.find((n) => n.idx === idx)?.node ?? null, orig: true }));
+    const known = new Set(road.nodes.map((n) => n.node));
+    for (const ins of list) {
+      const sPos = cum[ins.k] + ins.t * (cum[ins.k + 1] - cum[ins.k]);
+      let best = null;
+      for (const v of verts) if (Math.abs(v.s - sPos) < 1.2 && (!best || Math.abs(v.s - sPos) < Math.abs(best.s - sPos))) best = v;
+      if (best) best.node ??= ins.node;
+      else verts.push({ s: sPos, p: [ins.x, ins.z], node: ins.node, orig: false });
+    }
+    verts.sort((p, q) => p.s - q.s);
+    const pts = verts.map((v) => v.p);
+    const fresh = [];
+    verts.forEach((v, idx) => {
+      if (!v.node || fresh.some((n) => n.node === v.node)) return;
+      if (!known.has(v.node)) {
+        const end = idx === 0 || idx === verts.length - 1;
+        v.node.deg += end ? 1 : 2;
+        v.node.endpoint ||= end;
+        v.node.roads++;
+        v.node.hw = Math.max(v.node.hw, road.hw);
+        v.node.sidewalk ||= SIDEWALK.has(road.cls) && !road.ramp;
+      }
+      fresh.push({ idx, node: v.node });
+    });
+    road.nodes = fresh;
+    road.line = makeLine(pts);
+  }
 }
 
 export function pointAt(line, s) {
@@ -705,7 +845,7 @@ export class World {
         for (const line of f.loadGeometry()) {
           for (const piece of clipLine(line, layer.extent)) {
             const pts = piece.map(P);
-            const road = { line: makeLine(pts), cls: p.class, hw, oneway, ramp: p.ramp === 1, nodes: [] };
+            const road = { line: makeLine(pts), cls: p.class, hw, oneway, ramp: p.ramp === 1, bridge: p.brunnel === 'bridge', nodes: [] };
             if (road.line.length < 0.5) continue;
             piece.forEach((pt, idx) => {
               if (!pt.orig) return;
@@ -726,6 +866,8 @@ export class World {
         await breathe();
       }
     }
+
+    findHiddenJunctions(roads, nodes);
 
     // ---- Traffic signals: arms (outgoing directions) per junction, then pick signalised ones ----
     for (const road of roads) {
@@ -749,6 +891,7 @@ export class World {
       const major = node.arms.filter((a) => SIGNAL_CLASSES.has(a.cls));
       if (major.length < 2) continue;
       const j = {
+        kind: 'signal',
         x: node.x,
         z: node.z,
         r: node.hw + 1.5,
@@ -756,9 +899,32 @@ export class World {
         offset: hash(Math.floor(node.x * 31 + node.z * 17)) * SIGNAL_CYCLE,
         arms: node.arms,
       };
-      node.signal = j;
+      node.signal = node.ctl = j;
       tile.signals.push(j);
       this.gridAdd(tile, { type: 'signal', j }, j.x - j.r - 3, j.z - j.r - 3, j.x + j.r + 3, j.z + j.r + 3);
+    }
+
+    // ---- Unsignalised junctions: right of way from the road hierarchy (US practice) ----
+    // A through road of the highest class keeps priority and the side roads get stop signs (minor/service)
+    // or yield signs (bigger roads). Where no road dominates — equal minor streets, or a single bigger arm —
+    // it's an all-way stop: everyone stops, then goes in arrival order.
+    tile.controls = [];
+    for (const node of nodes.values()) {
+      if (!node.arms || node.arms.length < 3 || node.signal) continue;
+      const ranks = node.arms.map((a) => ROAD_RANK[a.cls] ?? 1);
+      const max = Math.max(...ranks);
+      const priority = ranks.filter((r) => r === max).length >= 2 && ranks.some((r) => r < max);
+      const j = {
+        kind: priority ? 'priority' : 'allway',
+        x: node.x,
+        z: node.z,
+        r: node.hw + 1.5,
+        arms: node.arms.map((a, i) => ({ ...a, ctl: priority && ranks[i] === max ? 'main' : !priority || ranks[i] <= 1 ? 'stop' : 'yield' })),
+        waiters: new Map(), // traffic car → time it came to a stop at the line
+      };
+      node.ctl = j;
+      tile.controls.push(j);
+      this.gridAdd(tile, { type: 'ctl', j }, j.x - j.r - 3, j.z - j.r - 3, j.x + j.r + 3, j.z + j.r + 3);
     }
 
     // ---- Road names ----
@@ -802,11 +968,16 @@ export class World {
       }
       ribbon(roadBuf, line, hw);
       if (sidewalk) ribbon(sideBuf, line, hw + SIDEWALK_W, 6);
-      if (sidewalk && line.length > 25) tile.walkways.push({ line, hw, tile });
+      if (sidewalk && line.length > 25) {
+        const junctions = road.nodes.filter((n) => n.node.ctl).map((n) => ({ s: line.cum[n.idx], j: n.node.ctl }));
+        tile.walkways.push({ line, hw, tile, junctions });
+      }
       // Drivable lanes for traffic, with their endpoints indexed so cars can route between roads.
       if (cls !== 'service' && cls !== 'track' && line.length > 4) {
         const lane = { line, hw, oneway: road.oneway, cls, tile, parking };
         lane.signals = road.nodes.filter((n) => n.node.signal).map((n) => ({ s: line.cum[n.idx], j: n.node.signal }));
+        lane.junctions = road.nodes.filter((n) => n.node.ctl).map((n) => ({ s: line.cum[n.idx], j: n.node.ctl }));
+        lane.rank = ROAD_RANK[cls] ?? 1;
         tile.lanes.push(lane);
         for (const atStart of [true, false]) {
           const [ex, ez] = pts[atStart ? 0 : pts.length - 1];
@@ -847,12 +1018,16 @@ export class World {
         for (const [a, b] of spans) kerb(kerbBuf, line, a, b, hw);
       }
       if (parking) {
+        // Kerbside parking is patchy: some block faces are empty (hydrants, driveways, no-parking
+        // zones), the rest are about a third full — roughly 1 in 5 spaces taken overall.
         for (const [a, b] of spans) {
+          const [mx, mz] = pointAt(line, (a + b) / 2);
+          for (const sd of [1, -1]) {
+            if (hash(Math.floor(mx * 0.37 + mz * 0.53 + sd * 17)) < 0.4) continue; // this block face: no parking
           for (let s0 = a + 4.5; s0 < b - 4.5; s0 += 6.2) {
-            for (const sd of [1, -1]) {
               const [px, pz, i] = pointAt(line, s0);
               const hh = hash(Math.floor(px * 13.7 + pz * 7.1 + sd * 3));
-              if (hh > 0.55) continue; // ~55 % of kerb spaces taken
+              if (hh > 0.34) continue; // ~1 in 3 spaces taken on the faces that allow parking
               const [nx, nz] = line.nrm[i];
               const o = sd * (hw - PARK_OFF);
               const seg = line.pts;
@@ -1029,6 +1204,7 @@ export class World {
     // Keep parked cars that don't touch a building (narrow real streets are widened to standard widths),
     // register them as obstacles; ParkedField draws the ones near the car.
     if (tile.signals.length) this.buildSignals(tile, group);
+    if (tile.controls.length) this.buildSigns(tile, group);
 
     tile.parked = parked.filter((p) => {
       for (const [a, b] of [[2.4, 0.95], [2.4, -0.95], [-2.4, 0.95], [-2.4, -0.95], [0, 0]]) {
@@ -1148,6 +1324,103 @@ export class World {
     poles.castShadow = housings.castShadow = true;
     group.add(poles, housings, lenses);
     tile.signalLenses = { mesh: lenses, info: lensInfo };
+  }
+
+  // Stop / yield signs on the near-right corner of every controlled approach of an unsignalised junction.
+  buildSigns(tile, group) {
+    const signs = { stop: [], yield: [] };
+    for (const j of tile.controls) {
+      for (const arm of j.arms) {
+        if (arm.ctl === 'main') continue;
+        const rx = arm.oz; // right-hand side of traffic arriving along -arm
+        const rz = -arm.ox;
+        const x = j.x + arm.ox * (j.r + 1.6) + rx * (arm.hw + 0.7);
+        const z = j.z + arm.oz * (j.r + 1.6) + rz * (arm.hw + 0.7);
+        signs[arm.ctl].push({ x, z, face: Math.atan2(arm.ox, arm.oz) });
+        this.gridAdd(tile, { type: 'pole', x, z, r: 0.08 }, x - 1, z - 1, x + 1, z + 1);
+      }
+    }
+    const kit = (this.signKit ??= (() => {
+      const face = (draw) => {
+        const c = document.createElement('canvas');
+        c.width = c.height = 128;
+        draw(c.getContext('2d'));
+        const t = new THREE.CanvasTexture(c);
+        t.colorSpace = THREE.SRGBColorSpace;
+        t.anisotropy = 4;
+        return new THREE.MeshStandardMaterial({ map: t, alphaTest: 0.5, roughness: 0.5 });
+      };
+      const poly = (g, n, r, rot) => {
+        g.beginPath();
+        for (let i = 0; i < n; i++) {
+          const a = rot + (i * 2 * Math.PI) / n;
+          g[i ? 'lineTo' : 'moveTo'](64 + Math.cos(a) * r, 64 + Math.sin(a) * r);
+        }
+        g.closePath();
+      };
+      return {
+        pole: new THREE.CylinderGeometry(0.035, 0.035, 2.25, 6).translate(0, 1.12, 0),
+        plate: new THREE.PlaneGeometry(0.76, 0.76).translate(0, 2.3, 0.045),
+        back: new THREE.CircleGeometry(0.36, 8, Math.PI / 8).rotateY(Math.PI).translate(0, 2.3, 0.04),
+        metal: new THREE.MeshStandardMaterial({ color: 0x8d9196, roughness: 0.5, metalness: 0.6 }),
+        backMat: new THREE.MeshStandardMaterial({ color: 0x9a9da1, roughness: 0.6, metalness: 0.4 }),
+        stop: face((g) => {
+          poly(g, 8, 63, Math.PI / 8);
+          g.fillStyle = '#fff';
+          g.fill();
+          poly(g, 8, 57, Math.PI / 8);
+          g.fillStyle = '#c8102e';
+          g.fill();
+          g.fillStyle = '#fff';
+          g.font = 'bold 34px Helvetica, Arial, sans-serif';
+          g.textAlign = 'center';
+          g.textBaseline = 'middle';
+          g.fillText('STOP', 64, 66);
+        }),
+        yield: face((g) => {
+          g.beginPath();
+          g.moveTo(4, 14);
+          g.lineTo(124, 14);
+          g.lineTo(64, 118);
+          g.closePath();
+          g.fillStyle = '#c8102e';
+          g.fill();
+          g.beginPath();
+          g.moveTo(30, 29);
+          g.lineTo(98, 29);
+          g.lineTo(64, 88);
+          g.closePath();
+          g.fillStyle = '#fff';
+          g.fill();
+        }),
+      };
+    })());
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    const one = new THREE.Vector3(1, 1, 1);
+    for (const kind of ['stop', 'yield']) {
+      const list = signs[kind];
+      if (!list.length) continue;
+      const poles = new THREE.InstancedMesh(kit.pole, kit.metal, list.length);
+      const plates = new THREE.InstancedMesh(kit.plate, kit[kind], list.length);
+      const backs = new THREE.InstancedMesh(kit.back, kit.backMat, list.length);
+      list.forEach((sg, i) => {
+        q.setFromAxisAngle(up, sg.face);
+        m4.compose(new THREE.Vector3(sg.x, 0, sg.z), q, one);
+        for (const im of [poles, plates, backs]) im.setMatrixAt(i, m4);
+      });
+      for (const im of [poles, plates, backs]) im.computeBoundingSphere();
+      poles.castShadow = plates.castShadow = true;
+      group.add(poles, plates, backs);
+    }
+  }
+
+  // Unsignalised controlled junctions (stop / yield / all-way) within r metres of (x, z).
+  controlsNear(x, z, r = 30) {
+    const out = [];
+    for (const it of this.nearby(x, z, r)) if (it.type === 'ctl' && !out.includes(it.j)) out.push(it.j);
+    return out;
   }
 
   // Light the lamps for the current phase of every loaded signal.
